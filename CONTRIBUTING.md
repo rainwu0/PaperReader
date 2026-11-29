@@ -57,6 +57,10 @@ pwsh -NoProfile -File app/scripts/check.ps1
 - 要看別人的原始碼才弄得懂時，讀懂後關掉，用自己的設計重寫，並在註解或說明裡寫明參考了哪個專案的哪個做法。
 - 新增外部函式庫時，確認授權與 Apache-2.0 相容（`cargo deny check` 只放行寬鬆的授權）。要求衍生作品同樣開源的授權（GPL、AGPL 等）請先在 issue 討論。
 
+## 用 AI 工具協助貢獻
+
+可以。請自己讀過、跑過上面的檢查再提交，並在拉取要求裡寫明哪些部分是 AI 協助的。本專案自己的 AI 協作情形見[AI 協作聲明](docs/ai-collaboration.md)。
+
 ## English summary
 
 - **Build:** Tauri 2 (Rust core and shell, React and TypeScript UI, Kotlin for Android). See `README.md` ("Build from Source") and `app/README.md`. Useful commands in `app/`: `npm ci`, `npm run dev`, `npm run typecheck`, `npm run lint`, `npm run test:ui`, `npm run build`, `cargo test --workspace`.
@@ -65,4 +69,5 @@ pwsh -NoProfile -File app/scripts/check.ps1
 - **Versions:** the version format and what each part means are in `規格/05_版號規則.md` (Traditional Chinese). `node app/scripts/bump-version.mjs <version>` updates every place at once; `check.ps1` verifies they agree.
 - **Language:** code comments and project docs are mainly in Traditional Chinese; issues and pull requests in English are welcome.
 - **License:** contributions are licensed under Apache-2.0, the same as the project.
+- **AI assistance:** fine to use. Read it yourself, run the checks, and say in the pull request which parts were AI-assisted. See `docs/ai-collaboration.en.md` for how this project itself is built.
 - **Learning from other projects:** learn from their approach, do not copy code, styles, icons, UI text, layouts, names or trademarks. If you had to read source to understand something, rewrite it from your own design and note the reference. Make sure any new third-party library has a permissive license.

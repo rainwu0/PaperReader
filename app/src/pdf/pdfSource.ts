@@ -4,11 +4,24 @@
 // PDF.js 用相容版（legacy：預設版在舊的系統網頁元件上開不了檔）。
 
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
+import rendererUrl from "pdfjs-dist/legacy/build/pdf.renderer.min.mjs?url";
 import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import { api } from "../api";
 import { filterChunk, type ChunkLike, type Rect } from "../translate/textFilter";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
+/**
+ * 閱讀畫面的頁面畫布用硬體加速（PDF.js 的 `enableHWA`）。預設關閉；開啟時由系統的繪圖元件畫頁面，
+ * 效果因裝置與系統網頁元件的版本而異。只用在閱讀畫面（縮圖、產生譯本用的頁面不需要）。
+ */
+export const HARDWARE_CANVAS = false;
+/**
+ * 把畫頁面的繪圖指令放到另一條 worker 上做（PDF.js 的 `rendererSrc`），主執行緒只把畫好的圖貼上去。
+ * 預設關閉；開啟時，那條 worker 起不來會由 PDF.js 自己退回主執行緒畫。效果因裝置而異。只用在閱讀畫面。
+ */
+export const RENDER_IN_WORKER = false;
+if (RENDER_IN_WORKER) pdfjs.GlobalWorkerOptions.rendererSrc = rendererUrl;
 
 export const CHUNK = 262_144; // 分段讀取的大小
 const CONCURRENCY = 6;
@@ -122,17 +135,19 @@ export class MaterialRangeTransport extends pdfjs.PDFDataRangeTransport {
 /**
  * 文字層：頁面上透明、可以選取的文字（劃線要用瀏覽器原生的選取）。
  * `covers` 是產生的譯本 PDF 在這一頁蓋住的範圍：被蓋掉的原文不放進文字層，選字只選得到譯文（`translate/buildPdf.ts`）。
+ * `onChunk` 拿到串流過的每一段文字（已經濾掉被蓋住的）：呼叫的一方順便收一份這一頁的文字，不必再向 worker 要一次。
  */
 export function makeTextLayer(
   page: pdfjs.PDFPageProxy,
   container: HTMLDivElement,
   viewport: pdfjs.PageViewport,
   covers?: Rect[],
+  onChunk?: (chunk: { items: readonly unknown[] }) => void,
 ): pdfjs.TextLayer {
   pdfjs.setLayerDimensions(container, viewport);
   const raw = page.streamTextContent(covers ? { includeMarkedContent: true } : {});
   const stack: boolean[] = [];
-  const source = covers
+  let source: ReadableStream = covers
     ? raw.pipeThrough(
         new TransformStream({
           transform(chunk, controller) {
@@ -141,6 +156,16 @@ export function makeTextLayer(
         }),
       )
     : raw;
+  if (onChunk) {
+    source = source.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          onChunk(chunk as { items: readonly unknown[] });
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+  }
   return new pdfjs.TextLayer({
     textContentSource: source as never,
     container,
@@ -179,8 +204,11 @@ export async function unlessStopped<T>(
   }
 }
 
-/** 開始載入一份原文（先讀開頭一段，其餘由 PDF.js 需要時再要）。呼叫的人要等 `opened`，用完呼叫 `closePdf`。 */
-export async function startPdf(paperId: string, materialId: string, size: number): Promise<PdfSource> {
+/**
+ * 開始載入一份原文（先讀開頭一段，其餘由 PDF.js 需要時再要）。呼叫的人要等 `opened`，用完呼叫 `closePdf`。
+ * `forReading`：開來讀（閱讀畫面）的才用硬體畫布與繪製 worker；開一下就關的（封面、篇名、產生時分段）不用。
+ */
+export async function startPdf(paperId: string, materialId: string, size: number, forReading = false): Promise<PdfSource> {
   const head = new Uint8Array(await api.readMaterialRange(paperId, materialId, 0, Math.min(size, CHUNK)));
   const transport = new MaterialRangeTransport(paperId, materialId, size, head);
   const task = pdfjs.getDocument({
@@ -188,6 +216,8 @@ export async function startPdf(paperId: string, materialId: string, size: number
     rangeChunkSize: CHUNK,
     disableAutoFetch: true,
     disableStream: true,
+    enableHWA: forReading && HARDWARE_CANVAS,
+    disableWorkerRendering: !(forReading && RENDER_IN_WORKER),
     ...assets(),
   });
   const opened = Promise.race([task.promise, transport.failure]);
@@ -209,7 +239,7 @@ function assets() {
 
 /** 從已經在記憶體裡的位元組打開（產生譯本 PDF 時看原文的圖形）。PDF.js 會把位元組搬走，要留著用的給一份複本。用完 `task.destroy()`。 */
 export function openBytes(data: Uint8Array): pdfjs.PDFDocumentLoadingTask {
-  return pdfjs.getDocument({ data, ...assets() });
+  return pdfjs.getDocument({ data, disableWorkerRendering: true, ...assets() });
 }
 
 /** 收掉載入工作與傳輸層（停止還在排隊的讀取）。 */

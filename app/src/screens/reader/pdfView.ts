@@ -13,6 +13,7 @@ import { HIGHLIGHT_COLOR, type Rect } from "../../api/types";
 import { columnAt, layoutPages, type ColumnSpan, type PageInput } from "../../translate/layout";
 import { markerRoom, placeMarkers, type CommentAnchor } from "./commentLayout";
 import { coversFromInfo, filterChunk, type ChunkLike, type Covers, type TextItemLike } from "../../translate/textFilter";
+import { fitDpr } from "./canvasBudget";
 import { InkLayer, type BrushStyle, type InkStroke, type NewStroke } from "./pdfInk";
 import { attachPinch } from "./pdfPinch";
 import { captureSelection, firstVisibleLine, layerText, type SelectionCapture } from "./pdfSelection";
@@ -20,6 +21,8 @@ import { sentenceContext } from "./quickText";
 import { makeTextLayer, startPdf, type MaterialRangeTransport } from "../../pdf/pdfSource";
 import type { PageRegion } from "../../ext/types";
 import { toRawItems } from "../../translate/extract";
+import { boxSize, sameSizes, type PageSize } from "./pageLayout";
+import { pickNext, spanAt, type QueueLayout } from "./pdfQueue";
 import { RegionLayer, type RegionSource } from "./pdfRegions";
 import { segmentAt, shownText, type Seg } from "./segments";
 import { trackTextLayer } from "./textLayerGap";
@@ -34,12 +37,18 @@ export type { SwitchPosition } from "./viewSync";
 const PAD = 8; // 縮放 1 倍時的邊距與頁間距（CSS 像素）
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
-/**
- * 一頁畫布最多幾個像素（超過就降低清晰度）。原本 1,200 萬（每頁約 48 MB），放大後上下預先畫的幾頁加起來很重；
- * PDF.js 官方檢視器在手機上限 524 萬（`web/app_options.js` 的 `maxCanvasPixels`，再用局部的細節畫布補清晰度）。
- * 這裡沒有局部畫布，取 800 萬：放大到 2.5 倍仍接近螢幕的像素比，4 倍時略降。
- */
-const MAX_CANVAS_PIXELS = 8_000_000;
+/** 背景讀每一頁的大小，一次幾頁。 */
+const SIZE_BATCH = 8;
+/** 頁數超過這個數就不在背景一口氣讀每一頁的大小（大檔會把整份檔案都拉來讀）；靠畫好每一頁時記下它的大小。 */
+const SIZE_SCAN_MAX = 150;
+/** 讀到大小不同的頁之後，要重排時遇到手勢、選字、筆刷在進行：每隔多久再試一次（毫秒）、最多幾次。 */
+const RELAYOUT_RETRY_MS = 600;
+const RELAYOUT_TRIES = 30;
+
+/** 文字層還沒建好時，要文字層的操作（整段短評、第一行）最多等多久（毫秒）。 */
+const TEXT_WAIT_MS = 2000;
+/** 最近讀過的幾頁文字留著（雙擊放大、可點區域、整段短評用）。 */
+const PAGE_TEXT_KEEP = 24;
 /** 畫面上下各預先畫多遠（畫面高度的比例）。原本 1.2，縮放 1 倍時一次畫 8 到 10 頁；PDF.js 只多畫前後一頁。 */
 const PRELOAD = 0.6;
 /** 雙擊放大與縮回的過場（毫秒）；系統開了「移除動畫」時直接換。 */
@@ -90,6 +99,10 @@ interface PageSlot {
   n: number;
   box: HTMLDivElement;
   rendered: boolean;
+  /** 正在畫這一頁（`renderPage` 還沒結束）。 */
+  busy: boolean;
+  /** 在這個比例上畫失敗了（不是被取消）：比例不變就不再挑它；`refreshPages` 或換了比例才再試。 */
+  failedScale: number | null;
   token: number;
   /**
    * 畫好的這一頁的座標換算（頁面座標 ⇄ 畫好時的畫面像素）。換了縮放、新的比例還沒畫好時（`k` 不是 1），
@@ -98,8 +111,14 @@ interface PageSlot {
   viewport: pdfjs.PageViewport | null;
   /** 頁框的大小是畫好時的幾倍（1 是不必重畫）。 */
   k: number;
-  /** 文字層（PDF.js 的物件）：換縮放時更新比例就好，不重新向 worker 要文字、不重建。 */
+  /** 畫這一頁用的頁面物件（`release` 時交還，不是每次畫完就清）。 */
+  page: pdfjs.PDFPageProxy | null;
+  /** 文字層（PDF.js 的物件）：換縮放時更新比例就好，不重新向 worker 要文字、不重建。建好才有。 */
   textLayerObj: pdfjs.TextLayer | null;
+  /** 正在建的文字層（還沒建好；放掉這一頁或重建時取消）。 */
+  textBuilding: pdfjs.TextLayer | null;
+  /** 這一頁的文字層建好了沒：建好是 `true`，建不出來（掃描版）或被放掉是 `false`。還沒開始建是 `null`。 */
+  textReady: Promise<boolean> | null;
   /** 取消文字層空隙墊片的登記（`textLayerGap.ts`）；沒有登記是 `null`。 */
   gapOff: (() => void) | null;
   hlLayer: HTMLDivElement | null;
@@ -158,13 +177,17 @@ export class PdfView {
   private slots: PageSlot[] = [];
   private pageW = 595;
   private pageH = 842;
+  /** 每一頁（頁序從 0 起）縮放 1 倍時的大小。背景讀到每頁自己的大小之前，先當成都和第一頁一樣。 */
+  private sizes: PageSize[] = [];
   private zoom = 1;
   private lastPage = 0;
   /** 最後一次在畫面還接著時量到的位置。離開畫面時 DOM 可能已經被拿掉，這時量不到，改用它。 */
   private lastKnown: ViewPosition | null = null;
   private lastSwitch: SwitchPosition | null = null;
-  private queue: number[] = [];
   private rendering = false;
+  /** 最近一次捲動的方向（1 往下、-1 往上、0 還沒捲過）：預先畫時順著方向的先畫。 */
+  private scrollDir: -1 | 0 | 1 = 0;
+  private lastScrollTop = 0;
   /** 正在畫的那一頁（換縮放時取消：它的比例已經不對了）。 */
   private renderTask: { slot: PageSlot; task: pdfjs.RenderTask } | null = null;
   /** 雙指縮放或雙擊放大的過場進行中：「看得到哪幾頁」的判斷暫停（內容在做 transform，量到的不是真的位置）。 */
@@ -192,7 +215,7 @@ export class PdfView {
 
   /** 開啟原文。回傳總頁數。開啟之後才讀不出來的（某幾頁）經 `onReadError` 通知。 */
   async load(paperId: string, materialId: string, size: number): Promise<number> {
-    const { opened, transport } = await startPdf(paperId, materialId, size);
+    const { opened, transport } = await startPdf(paperId, materialId, size, true);
     this.transport = transport;
     const pdf = await opened;
     transport.onFailure((e) => {
@@ -217,10 +240,12 @@ export class PdfView {
     const vp = first.getViewport({ scale: 1 });
     this.pageW = vp.width;
     this.pageH = vp.height;
+    this.sizes = Array.from({ length: pdf.numPages }, () => ({ w: vp.width, h: vp.height }));
     first.cleanup();
     this.lastWidth = this.contentWidth();
     this.attach();
     this.layout();
+    void this.loadSizes(pdf);
     return pdf.numPages;
   }
 
@@ -250,7 +275,9 @@ export class PdfView {
       const want = exact.replace(/\s+/g, "");
       return want === "" || here.includes(want);
     } finally {
-      page.cleanup();
+      // 畫在畫面上（或正在畫）的頁，指令清單留著給換縮放用
+      const slot = this.slots[pageIndex];
+      if (!slot?.rendered && !slot?.busy) page.cleanup();
     }
   }
 
@@ -434,6 +461,60 @@ export class PdfView {
 
   // ---------- 版面 ----------
 
+  /**
+   * 背景讀每一頁自己的大小（有橫向頁、附錄大圖的 PDF 每頁大小不同）。都和第一頁一樣就什麼都不做；
+   * 有不同的，照每頁自己的大小重排，位置不動。
+   */
+  private async loadSizes(pdf: pdfjs.PDFDocumentProxy) {
+    const next = this.sizes.slice();
+    const total = pdf.numPages;
+    if (total > SIZE_SCAN_MAX) return;
+    for (let from = 2; from <= total; from += SIZE_BATCH) {
+      const ns = Array.from({ length: Math.min(SIZE_BATCH, total - from + 1) }, (_, k) => from + k);
+      const got = await Promise.all(
+        ns.map((n) =>
+          pdf
+            .getPage(n)
+            .then((page) => {
+              const v = page.getViewport({ scale: 1 });
+              return { w: v.width, h: v.height };
+            })
+            .catch(() => null),
+        ),
+      );
+      if (this.destroyed || this.pdf !== pdf) return;
+      got.forEach((size, k) => {
+        const n = ns[k];
+        if (size && n !== undefined) next[n - 1] = size;
+      });
+      // 讓出，不和頁面的繪製搶
+      await new Promise<void>((r) => window.setTimeout(r, 0));
+    }
+    if (this.destroyed || this.pdf !== pdf || sameSizes(this.sizes, next)) return;
+    this.applySizes(next, RELAYOUT_TRIES);
+  }
+
+  /** 換上每頁自己的大小。手勢、選字、筆刷進行中先不動（稍後再試）；畫面中線那一處不動。 */
+  private applySizes(next: PageSize[], tries: number) {
+    if (this.destroyed || !this.pdf) return;
+    const busy = this.gesturing || this.inkLayer.active || !(window.getSelection()?.isCollapsed ?? true);
+    if (busy) {
+      if (tries > 0) window.setTimeout(() => this.applySizes(next, tries - 1), RELAYOUT_RETRY_MS);
+      return;
+    }
+    const sc = this.o.scroll;
+    const at = this.slots.length > 0 && sc.isConnected ? this.getSwitchPosition() : null;
+    this.sizes = next;
+    this.rescale();
+    if (at) {
+      const to = scrollFor(this.pageBoxes(), at, this.scrollBox());
+      sc.scrollTop = to.top;
+      sc.scrollLeft = to.left;
+    }
+    this.reportPage();
+    this.refreshPages();
+  }
+
   private contentWidth(): number {
     const cs = getComputedStyle(this.o.scroll);
     return (
@@ -453,7 +534,6 @@ export class PdfView {
   private layout() {
     const { wrap } = this.o;
     this.observer?.disconnect();
-    this.queue = [];
     this.cancelRender();
     for (const slot of this.slots) this.release(slot);
     wrap.replaceChildren();
@@ -464,25 +544,29 @@ export class PdfView {
     const pad = PAD * this.zoom;
     wrap.style.padding = `${pad}px`;
     wrap.style.width = `${this.pageW * s + 2 * pad}px`;
-    const w = this.pageW * s;
-    const h = this.pageH * s;
     const frag = document.createDocumentFragment();
     for (let n = 1; n <= pdf.numPages; n++) {
       const box = document.createElement("div");
       box.className = "pg";
       box.dataset["n"] = String(n);
-      box.style.width = `${w}px`;
-      box.style.height = `${h}px`;
+      const size = boxSize(this.sizes[n - 1] ?? { w: this.pageW, h: this.pageH }, s);
+      box.style.width = `${size.width}px`;
+      box.style.height = `${size.height}px`;
       box.style.marginBottom = `${n === pdf.numPages ? 0 : pad}px`;
       frag.appendChild(box);
       this.slots.push({
         n,
         box,
         rendered: false,
+        busy: false,
+        failedScale: null,
         token: 0,
         viewport: null,
         k: 1,
+        page: null,
         textLayerObj: null,
+        textBuilding: null,
+        textReady: null,
         gapOff: null,
         hlLayer: null,
         textLayer: null,
@@ -499,9 +583,12 @@ export class PdfView {
         for (const e of entries) {
           const slot = this.slots[Number((e.target as HTMLElement).dataset["n"]) - 1];
           if (!slot) continue;
-          if (e.isIntersecting) this.enqueue(slot.n);
-          else this.release(slot);
+          if (e.isIntersecting) continue;
+          // 離開範圍：畫失敗的記號也清掉，再進來時重試
+          slot.failedScale = null;
+          this.release(slot);
         }
+        void this.drain();
       },
       { root: this.o.scroll, rootMargin: `${PRELOAD * 100}% 0px` },
     );
@@ -521,13 +608,12 @@ export class PdfView {
     const pad = PAD * this.zoom;
     wrap.style.padding = `${pad}px`;
     wrap.style.width = `${this.pageW * s + 2 * pad}px`;
-    const w = `${this.pageW * s}px`;
-    const h = `${this.pageH * s}px`;
     const last = this.slots.length;
     for (const slot of this.slots) {
       const box = slot.box;
-      box.style.width = w;
-      box.style.height = h;
+      const size = boxSize(this.sizes[slot.n - 1] ?? { w: this.pageW, h: this.pageH }, s);
+      box.style.width = `${size.width}px`;
+      box.style.height = `${size.height}px`;
       box.style.marginBottom = `${slot.n === last ? 0 : pad}px`;
       if (!slot.rendered || !slot.viewport) continue;
       slot.k = s / slot.viewport.scale;
@@ -542,25 +628,23 @@ export class PdfView {
   }
 
   /**
-   * 照現在的捲動位置決定要畫哪幾頁：畫面裡與上下 `PRELOAD` 以內的頁，離畫面中間近的先畫（還沒畫的、比例不對的）；
-   * 離得遠的放掉。縮放之後呼叫（手勢途中「看得到哪幾頁」的判斷暫停了）。
+   * 照現在的捲動位置決定要畫哪幾頁：範圍外的放掉，範圍內沒畫好或比例不對的由 `drain` 一頁一頁挑（離畫面中間近的先）。
+   * 縮放之後呼叫（手勢途中「看得到哪幾頁」的判斷暫停了）。
    */
   private refreshPages() {
     const sc = this.o.scroll;
     const margin = sc.clientHeight * PRELOAD;
-    const top = sc.scrollTop - margin;
-    const bottom = sc.scrollTop + sc.clientHeight + margin;
-    const mid = sc.scrollTop + sc.clientHeight / 2;
-    const near: Array<{ slot: PageSlot; d: number }> = [];
-    for (const slot of this.slots) {
-      const y0 = slot.box.offsetTop;
-      const y1 = y0 + slot.box.offsetHeight;
-      if (y1 >= top && y0 <= bottom) near.push({ slot, d: Math.abs((y0 + y1) / 2 - mid) });
-      else this.release(slot);
-    }
-    near.sort((a, b) => a.d - b.d);
-    this.queue = near.filter((x) => !x.slot.rendered || x.slot.k !== 1).map((x) => x.slot.n);
+    const { first, last } = spanAt(this.queueLayout(), sc.scrollTop - margin, sc.scrollTop + sc.clientHeight + margin);
+    this.slots.forEach((slot, i) => {
+      slot.failedScale = null;
+      if (i < first || i > last) this.release(slot);
+    });
     void this.drain();
+  }
+
+  private queueLayout(): QueueLayout {
+    const slots = this.slots;
+    return { count: slots.length, top: (i) => slots[i]?.box.offsetTop ?? 0, height: (i) => slots[i]?.box.offsetHeight ?? 0 };
   }
 
   private cancelRender() {
@@ -571,26 +655,34 @@ export class PdfView {
 
   // ---------- 繪製 ----------
 
-  private enqueue(n: number) {
-    if (this.queue.includes(n)) return;
-    this.queue.push(n);
-    void this.drain();
+  /** 現在要畫的下一頁：範圍內、還沒畫好（或比例不對）、沒有剛在這個比例上失敗的，離畫面中間最近的。 */
+  private nextToRender(): PageSlot | null {
+    const sc = this.o.scroll;
+    const scale = this.scale();
+    const slots = this.slots;
+    const need = (i: number) => {
+      const slot = slots[i];
+      return !!slot && (!slot.rendered || slot.k !== 1) && slot.failedScale !== scale;
+    };
+    const i = pickNext(this.queueLayout(), need, { top: sc.scrollTop, height: sc.clientHeight }, sc.clientHeight * PRELOAD, this.scrollDir);
+    return i === null ? null : (slots[i] ?? null);
   }
 
   private async drain() {
     if (this.rendering) return;
     this.rendering = true;
     try {
-      // 縮放的手勢或過場途中停下（結束時 `refreshPages` 重排隊伍、再叫一次）
-      while (this.queue.length > 0 && !this.destroyed && !this.gesturing) {
-        const n = this.queue.shift();
-        const slot = n === undefined ? undefined : this.slots[n - 1];
-        // 畫好而且比例對的不再畫；比例不對的（換了縮放，`k` 不是 1）重畫
-        if (!slot || (slot.rendered && slot.k === 1)) continue;
+      // 縮放的手勢或過場途中停下（結束時 `refreshPages` 再叫一次）
+      while (!this.destroyed && !this.gesturing) {
+        const slot = this.nextToRender();
+        if (!slot) break;
+        const scale = this.scale();
+        const token = slot.token + 1;
         try {
           await this.renderPage(slot);
-        } catch {
-          // 這一頁畫不出來就留白，不影響其他頁
+        } catch (e) {
+          // 這一頁畫不出來就留白，不影響其他頁；被取消的（換了縮放、離開範圍）不算失敗
+          if (slot.token === token && (e as { name?: string } | null)?.name !== "RenderingCancelledException") slot.failedScale = scale;
         }
       }
     } finally {
@@ -602,14 +694,30 @@ export class PdfView {
     const pdf = this.pdf;
     if (!pdf) return;
     const token = ++slot.token;
+    slot.busy = true;
+    try {
+      await this.paintPage(slot, pdf, token);
+    } finally {
+      slot.busy = false;
+    }
+  }
+
+  private async paintPage(slot: PageSlot, pdf: pdfjs.PDFDocumentProxy, token: number) {
     const page = await pdf.getPage(slot.n);
+    // 等頁面的這段時間裡已經被放掉（滑過去了）：不用畫
+    if (slot.token !== token || this.destroyed) return;
     const scale = this.scale();
     const viewport = page.getViewport({ scale });
-    let dpr = Math.min(window.devicePixelRatio || 1, 3); // 螢幕的像素比，上限 3；畫布太大時下面再降
-    while (viewport.width * dpr * viewport.height * dpr > MAX_CANVAS_PIXELS && dpr > 0.5) dpr -= 0.25;
+    // 畫出來就知道這一頁真正的大小（背景沒讀的大檔靠這個）：記下，之後換縮放、放掉再畫都照它排
+    const actual = { w: viewport.width / scale, h: viewport.height / scale };
+    const known = this.sizes[slot.n - 1];
+    if (known && (Math.abs(known.w - actual.w) > 0.5 || Math.abs(known.h - actual.h) > 0.5)) this.sizes[slot.n - 1] = actual;
+    slot.page = page;
+    // 螢幕的像素比，上限 3；畫布太大時降低
+    const { dpr, width, height } = fitDpr(viewport.width, viewport.height, Math.min(window.devicePixelRatio || 1, 3));
     const canvas = document.createElement("canvas");
-    canvas.width = Math.floor(viewport.width * dpr);
-    canvas.height = Math.floor(viewport.height * dpr);
+    canvas.width = width;
+    canvas.height = height;
     canvas.style.width = `${viewport.width}px`;
     canvas.style.height = `${viewport.height}px`;
     const task = page.render({
@@ -624,7 +732,7 @@ export class PdfView {
       // 換了縮放而取消（或畫不出來）：新畫布丟掉，舊的那一份留著撐到下一次畫好
       canvas.width = 0;
       canvas.height = 0;
-      page.cleanup();
+      if (slot.token !== token) this.dropPage(slot, page);
       throw e;
     } finally {
       if (this.renderTask?.task === task) this.renderTask = null;
@@ -633,7 +741,7 @@ export class PdfView {
     if (slot.token !== token || !slot.box.isConnected || this.destroyed || Math.abs(this.scale() - scale) > 1e-6) {
       canvas.width = 0;
       canvas.height = 0;
-      page.cleanup();
+      if (slot.token !== token) this.dropPage(slot, page);
       return;
     }
     const old = slot.box.querySelector<HTMLCanvasElement>(":scope > canvas");
@@ -647,12 +755,18 @@ export class PdfView {
     hl.style.setProperty("--hl-fill", HIGHLIGHT_COLOR);
     // 文字層已經有了（換縮放重畫）：沿用，只更新比例（PDF.js 文字層的位置用 --scale-factor 換算）
     const reuse = slot.textLayer && slot.textLayerObj ? { tl: slot.textLayer, obj: slot.textLayerObj } : null;
+    if (!reuse) {
+      // 上一個還沒建好的文字層不要了：新的畫面上重建
+      slot.textBuilding?.cancel();
+      slot.textBuilding = null;
+      slot.textReady = null;
+    }
     const tl = reuse?.tl ?? document.createElement("div");
     if (!reuse) tl.className = "textLayer";
-    const sc = this.inkLayer.makeCanvas(slot, viewport);
     const ov = document.createElement("div");
     ov.className = "ov-layer";
-    slot.box.replaceChildren(canvas, ov, hl, tl, sc);
+    const oldInk = slot.strokeCanvas;
+    slot.box.replaceChildren(canvas, ov, hl, tl);
     slot.box.classList.remove("stale");
     slot.box.style.removeProperty("--k");
     slot.k = 1;
@@ -661,52 +775,80 @@ export class PdfView {
       old.width = 0;
       old.height = 0;
     }
+    if (oldInk) {
+      oldInk.width = 0;
+      oldInk.height = 0;
+    }
     slot.viewport = viewport;
     slot.hlLayer = hl;
     slot.textLayer = tl;
-    slot.strokeCanvas = sc;
+    slot.strokeCanvas = null;
     slot.ovLayer = ov;
     slot.cmLayer = null;
     slot.rendered = true;
     this.drawOverlay(slot);
     this.drawHighlights(slot);
     this.drawComments(slot);
-    this.inkLayer.draw(slot);
+    this.inkLayer.sync(slot);
     if (reuse) {
       try {
         reuse.obj.update({ viewport });
       } catch {
         // 更新不了就維持原樣（只影響選字的精準度）
       }
-      page.cleanup();
       return;
     }
-    // 文字層晚一點出來也沒關係：頁面圖先顯示
-    const layer = makeTextLayer(page, tl, viewport, this.covers?.pages[String(slot.n - 1)]);
-    try {
-      await layer.render();
-      if (slot.token === token && slot.textLayer === tl) {
+    // 文字層不在等待的鏈上：頁面圖先顯示，下一頁的畫布馬上開始，文字層自己慢慢建
+    slot.textReady = this.buildTextLayer(slot, page, tl, viewport, token);
+  }
+
+  /** 建這一頁的文字層，並順便收下這一頁的文字（串流經過時收，不再向 worker 要第二次）。交回建好了沒。 */
+  private buildTextLayer(slot: PageSlot, page: pdfjs.PDFPageProxy, tl: HTMLDivElement, viewport: pdfjs.PageViewport, token: number): Promise<boolean> {
+    const items: unknown[] = [];
+    const layer = makeTextLayer(page, tl, viewport, this.covers?.pages[String(slot.n - 1)], (chunk) => {
+      for (const it of chunk.items) items.push(it);
+    });
+    slot.textBuilding = layer;
+    return layer.render().then(
+      () => {
+        if (slot.token !== token || slot.textLayer !== tl || slot.textBuilding !== layer) return false;
+        slot.textBuilding = null;
         slot.textLayerObj = layer;
         slot.gapOff = trackTextLayer(tl);
-      }
-    } catch {
-      // 沒有文字層（掃描版或讀不出來）就只能看，不能選字
-    }
+        this.keepPageText(slot.n, { view: page.view as PageInput["view"], items: toRawItems({ items }) });
+        // 文字層畫好了：向外掛要這一頁的可點區域（有登記來源時）
+        this.regions.load(slot.n);
+        return true;
+      },
+      () => {
+        // 沒有文字層（掃描版或讀不出來）就只能看，不能選字
+        if (slot.textBuilding === layer) slot.textBuilding = null;
+        return false;
+      },
+    );
+  }
+
+  /** 這一頁不再需要它的頁面物件了：交還 worker 那一頭的指令清單與物件。 */
+  private dropPage(slot: PageSlot, page: pdfjs.PDFPageProxy) {
+    if (slot.page === page) slot.page = null;
     page.cleanup();
-    // 文字層畫好了：向外掛要這一頁的可點區域（有登記來源時）
-    if (slot.token === token && slot.rendered) this.regions.load(slot.n);
   }
 
   private release(slot: PageSlot) {
-    if (!slot.rendered) return;
+    // 還沒畫出來、也沒有在畫的頁什麼都不必做；正在畫的（滑過去了）取消，畫完的結果不用
+    if (!slot.rendered && !slot.busy) return;
     slot.token++;
     if (this.renderTask?.slot === slot) this.cancelRender();
+    if (!slot.rendered) return;
     for (const c of slot.box.querySelectorAll("canvas")) {
       c.width = 0;
       c.height = 0;
     }
     slot.textLayerObj?.cancel();
     slot.textLayerObj = null;
+    slot.textBuilding?.cancel();
+    slot.textBuilding = null;
+    slot.textReady = null;
     slot.gapOff?.();
     slot.gapOff = null;
     slot.box.replaceChildren();
@@ -721,6 +863,7 @@ export class PdfView {
     slot.strokeCanvas = null;
     slot.ovLayer = null;
     slot.cmLayer = null;
+    if (slot.page) this.dropPage(slot, slot.page);
   }
 
   // ---------- 段落的方框：原頁疊譯文、點一段看對照 ----------
@@ -728,6 +871,8 @@ export class PdfView {
   /** 這份 PDF 上每一段的方框，以第幾頁（從 1 起算）分。 */
   private segments = new Map<number, SegmentBox[]>();
   private overlayOn = false;
+  /** 每一段放得下的字級除以頁面比例（段的代號 → 譯文與比例；譯文改了就重量）。 */
+  private fontFit = new Map<string, { text: string; ratio: number }>();
   /** 剛跳過來、要指出來的那一段（一兩秒後拿掉）。 */
   private focus: { page: number; bbox: SegmentBox["bbox"] } | null = null;
   private focusTimer = 0;
@@ -737,6 +882,7 @@ export class PdfView {
   /** 換上這份 PDF 的段落方框（版面要和譯文疊加檔的原文相同：原文、或由它產生的譯本 PDF）；`null` 是沒有。 */
   setSegments(list: SegmentBox[] | null) {
     this.segments = new Map();
+    this.fontFit.clear();
     for (const b of list ?? []) {
       const arr = this.segments.get(b.page + 1) ?? [];
       arr.push(b);
@@ -778,6 +924,12 @@ export class PdfView {
       place(el, b.bbox);
       // 點一下暫看原文由閱讀畫面的點按處理（`peek`）：先等一下看是不是雙擊，雙擊是放大
       layer.appendChild(el);
+      // 量過放得下的字級（除以頁面比例）記著：換了縮放，方框與字等比例變，直接套，不再一次次量
+      const known = this.fontFit.get(b.id);
+      if (known && known.text === shown.text) {
+        el.style.fontSize = `${Math.max(5, known.ratio * vp.scale)}px`;
+        continue;
+      }
       // 字級從原文的字級開始，放不下就一點一點縮小，直到放得下為止
       let px = Math.max(5, (b.size ?? 10) * vp.scale);
       el.style.fontSize = `${px}px`;
@@ -785,6 +937,7 @@ export class PdfView {
         px *= 0.93;
         el.style.fontSize = `${px}px`;
       }
+      if (el.scrollHeight <= el.clientHeight + 1) this.fontFit.set(b.id, { text: shown.text, ratio: px / vp.scale });
     }
     if (this.focus && this.focus.page + 1 === slot.n) {
       const el = document.createElement("div");
@@ -861,13 +1014,14 @@ export class PdfView {
     const s = this.scale();
     // 方框的上緣與左緣換成從頁面左上角起算的像素（頁面還沒畫好時，用頁面的大小換算）
     const vp = slot.viewport;
+    const size = this.sizes[slot.n - 1] ?? { w: this.pageW, h: this.pageH };
     // 換了縮放、新的比例還沒畫好時，畫好時的位置要再乘上 `k`
     const vpPoint = vp
       ? (vp.convertToViewportPoint(Math.min(bbox[0], bbox[2]), Math.max(bbox[1], bbox[3])) as [number, number])
       : null;
     const [left, top] = vpPoint
       ? [vpPoint[0] * slot.k, vpPoint[1] * slot.k]
-      : [Math.min(bbox[0], bbox[2]) * s, (this.pageH - Math.max(bbox[1], bbox[3])) * s];
+      : [Math.min(bbox[0], bbox[2]) * s, (size.h - Math.max(bbox[1], bbox[3])) * s];
     sc.scrollTop = slot.box.offsetTop + top - sc.clientHeight / 4;
     if (sc.scrollWidth - sc.clientWidth > 1) {
       const padLeft = parseFloat(getComputedStyle(sc).paddingLeft || "0");
@@ -912,7 +1066,8 @@ export class PdfView {
     if (hit) return { page: hit.n - 1, x: hit.x, y: hit.y };
     // 正中落在兩頁之間的空隙（或那一頁還沒畫好）：用切換位置的頁與高度換算
     const p = this.getSwitchPosition();
-    return { page: p.page - 1, x: this.pageW / 2, y: this.pageH * (1 - p.mid) };
+    const size = this.sizes[p.page - 1] ?? { w: this.pageW, h: this.pageH };
+    return { page: p.page - 1, x: size.w / 2, y: size.h * (1 - p.mid) };
   }
 
   // ---------- 劃線的疊層 ----------
@@ -1087,6 +1242,24 @@ export class PdfView {
   // ---------- 整段短評：一段的範圍換成一次選取 ----------
 
   /**
+   * 這一頁的文字層：還在建就等它（最多 `TEXT_WAIT_MS`）；沒有建好（掃描版、逾時、頁被放掉）交回 `null`，
+   * 和「這一頁沒有文字層」時一樣。
+   */
+  private async textLayerOf(slot: PageSlot | undefined): Promise<HTMLDivElement | null> {
+    if (!slot?.rendered) return null;
+    const tl = slot.textLayer;
+    const ready = slot.textReady;
+    if (!tl) return null;
+    if (ready && !slot.textLayerObj) {
+      let timer = 0;
+      const ok = await Promise.race([ready, new Promise<boolean>((r) => (timer = window.setTimeout(() => r(false), TEXT_WAIT_MS)))]);
+      window.clearTimeout(timer);
+      if (!ok || !slot.rendered || slot.textLayer !== tl) return null;
+    }
+    return tl;
+  }
+
+  /**
    * 畫面上一點所在的那一段：有譯文疊加檔的段落（版面相同時）就用它，沒有就用這一頁的版面分析（`layout.ts`，
    * 和翻譯切段落同一套）。頁序從 0 起、PDF 頁面座標；找不到交回 `null`。
    */
@@ -1097,15 +1270,19 @@ export class PdfView {
     if (known) return { page: known.page, bbox: known.bbox };
     const input = await this.pageInput(hit.n).catch(() => null);
     if (!input || this.destroyed) return null;
-    const segs = layoutPages([input]).map((s, i) => ({
-      id: String(i),
-      page: hit.n - 1,
-      bbox: s.bbox,
-      kind: s.kind,
-      source: s.source,
-      target: null,
-      status: "pending",
-    }));
+    let segs = this.pageSegs.get(hit.n);
+    if (!segs) {
+      segs = layoutPages([input]).map((s, i) => ({
+        id: String(i),
+        page: hit.n - 1,
+        bbox: s.bbox,
+        kind: s.kind,
+        source: s.source,
+        target: null,
+        status: "pending",
+      }));
+      this.pageSegs.set(hit.n, segs);
+    }
     const seg = segmentAt(segs, hit.n - 1, hit.x, hit.y, 6);
     return seg ? { page: seg.page, bbox: seg.bbox } : null;
   }
@@ -1114,9 +1291,9 @@ export class PdfView {
    * 選起一段（頁序從 0 起、PDF 頁面座標的方框）裡的文字，換算成劃線要存的樣子，再取消選取：和手選的劃線存的欄位相同。
    * 那一頁要畫好、而且是現在的比例（縮放後還沒重畫好時交回 `null`）。DOM 裡的順序夾進了別欄的行時，矩形只留方框裡的。
    */
-  captureBox(page: number, bbox: SegmentBox["bbox"]): SelectionCapture | null {
+  async captureBox(page: number, bbox: SegmentBox["bbox"]): Promise<SelectionCapture | null> {
     const slot = this.slots[page];
-    const tl = slot?.textLayer;
+    const tl = await this.textLayerOf(slot);
     if (!slot?.rendered || !tl || slot.k !== 1) return null;
     const box = this.segmentRect(page, bbox);
     if (!box) return null;
@@ -1224,28 +1401,31 @@ export class PdfView {
   }
 
   /** 目前畫面裡第一行看得到的文字，當成「這一頁的短評」的依據（沒有選字時用）。 */
-  firstVisibleLine(): SelectionCapture | null {
-    return firstVisibleLine(this.o.scroll, this.slots[this.getPosition().page - 1], () => this.captureSelection());
+  async firstVisibleLine(): Promise<SelectionCapture | null> {
+    const slot = this.slots[this.getPosition().page - 1];
+    await this.textLayerOf(slot);
+    return firstVisibleLine(this.o.scroll, slot, () => this.captureSelection());
   }
 
   // ---------- 筆刷（`pdfInk.ts`） ----------
 
   /** 開（傳筆刷的樣子）或關（傳 `null`）筆刷。 */
   setBrush(style: BrushStyle | null) {
-    this.inkLayer.setBrush(style);
+    this.inkLayer.setBrush(style, this.renderedSlots());
   }
 
   /** 開關橡皮擦：開著時點到哪一筆就刪那一筆（畫筆暫時不畫）。 */
   setEraser(on: boolean) {
-    this.inkLayer.setEraser(on);
+    this.inkLayer.setEraser(on, this.renderedSlots());
   }
 
   /** 換上這一批已存下來的筆跡（整批取代）。 */
   setInk(list: InkStroke[]) {
-    this.inkLayer.setInk(
-      list,
-      this.slots.filter((s) => s.rendered),
-    );
+    this.inkLayer.setInk(list, this.renderedSlots());
+  }
+
+  private renderedSlots(): PageSlot[] {
+    return this.slots.filter((s) => s.rendered);
   }
 
   // ---------- 事件：捲動、縮放、視窗大小 ----------
@@ -1265,6 +1445,11 @@ export class PdfView {
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
+        const top = sc.scrollTop;
+        if (top !== this.lastScrollTop) {
+          this.scrollDir = top > this.lastScrollTop ? 1 : -1;
+          this.lastScrollTop = top;
+        }
         this.reportPage();
         this.o.onMove();
       });
@@ -1369,27 +1554,52 @@ export class PdfView {
 
   /** 雙擊放大之前的縮放（再雙擊回到它）；沒有雙擊放大過是 `null`。 */
   private zoomBefore: number | null = null;
-  /** 每頁的文字（雙擊放大到欄寬、可點區域用，讀過就留著）。 */
+  /** 最近讀過的幾頁文字（雙擊放大到欄寬、可點區域、整段短評用；最近用的排在最後，超過 `PAGE_TEXT_KEEP` 頁就丟最久沒用的）。 */
   private pageText = new Map<number, PageInput>();
+  /** 正在取的頁（同一頁同時被要幾次只取一次）。 */
+  private pageTextBusy = new Map<number, Promise<PageInput | null>>();
+  /** 一頁用版面分析切出的段（整段短評點到哪一段；跟著文字一起丟）。 */
+  private pageSegs = new Map<number, Seg[]>();
 
-  private async pageInput(n: number): Promise<PageInput | null> {
+  private keepPageText(n: number, input: PageInput) {
+    this.pageText.delete(n);
+    this.pageText.set(n, input);
+    this.pageSegs.delete(n);
+    while (this.pageText.size > PAGE_TEXT_KEEP) {
+      const oldest = this.pageText.keys().next().value;
+      if (oldest === undefined) break;
+      this.pageText.delete(oldest);
+      this.pageSegs.delete(oldest);
+    }
+  }
+
+  private pageInput(n: number): Promise<PageInput | null> {
     const cached = this.pageText.get(n);
-    if (cached) return cached;
+    if (cached) {
+      this.pageText.delete(n);
+      this.pageText.set(n, cached);
+      return Promise.resolve(cached);
+    }
+    let busy = this.pageTextBusy.get(n);
+    if (!busy) {
+      busy = this.fetchPageInput(n).finally(() => this.pageTextBusy.delete(n));
+      this.pageTextBusy.set(n, busy);
+    }
+    return busy;
+  }
+
+  private async fetchPageInput(n: number): Promise<PageInput | null> {
     const pdf = this.pdf;
     if (!pdf) return null;
     const page = await pdf.getPage(n);
-    try {
-      const content = await page.getTextContent({ includeMarkedContent: true });
-      // 產生的譯本 PDF：被蓋住的原文不算，只看看得到的譯文（和文字層一樣）
-      const cover = this.covers?.pages[String(n - 1)];
-      const items = (cover ? filterChunk(content as unknown as ChunkLike, cover, []).items : content.items) as TextItemLike[];
-      // 文字片段的轉換和逐篇處理、翻譯共用一份（`extract.ts` 的 `toRawItems`）
-      const input: PageInput = { view: page.view as PageInput["view"], items: toRawItems({ items }) };
-      this.pageText.set(n, input);
-      return input;
-    } finally {
-      page.cleanup();
-    }
+    const content = await page.getTextContent({ includeMarkedContent: true });
+    // 產生的譯本 PDF：被蓋住的原文不算，只看看得到的譯文（和文字層一樣）
+    const cover = this.covers?.pages[String(n - 1)];
+    const items = (cover ? filterChunk(content as unknown as ChunkLike, cover, []).items : content.items) as TextItemLike[];
+    // 文字片段的轉換和逐篇處理、翻譯共用一份（`extract.ts` 的 `toRawItems`）
+    const input: PageInput = { view: page.view as PageInput["view"], items: toRawItems({ items }) };
+    if (!this.destroyed) this.keepPageText(n, input);
+    return input;
   }
 
   /**
@@ -1453,6 +1663,7 @@ export class PdfView {
     this.transport?.destroy();
     for (const slot of this.slots) this.release(slot);
     this.slots = [];
+    this.sizes = [];
     void this.pdf?.loadingTask.destroy();
     this.pdf = null;
   }

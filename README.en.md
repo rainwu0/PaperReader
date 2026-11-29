@@ -25,6 +25,7 @@ PaperReader keeps your library on your own device as ordinary folders and files.
 - [Build from Source](#build-from-source)
 - [Privacy](#privacy)
 - [Documentation](#documentation)
+- [AI Collaboration](#ai-collaboration)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -165,12 +166,17 @@ Except for the privacy statement, the following documents are currently in Tradi
 | [Design principles](docs/設計理念.md) | Data as files, complete on one device, replaceable generation methods, plugins |
 | [Library format](docs/格式/文獻庫.md) | Folders, `paper.json`, materials, reading history, note files, `ink.json`, `references.json`, and compatibility rules (may change during 0.x) |
 | [Privacy](docs/privacy.en.md) ([繁體中文](docs/privacy.md)) | Where your data lives, when the app goes online, what it sends |
+| [AI collaboration](docs/ai-collaboration.en.md) ([繁體中文](docs/ai-collaboration.md)) | Who does what between the person and the AI, what that means, which features use AI |
 
 **Code documents**
 
 | Document | Contents |
 |---|---|
 | [`app/README.md`](app/README.md) | Code organization, checks and tool versions |
+
+## AI Collaboration
+
+PaperReader is directed by one human developer, and its code, tests and documentation are written mainly by AI models (Anthropic's Claude, working through Claude Code). The person sets the direction and makes the trade-offs, accepts the result on real phones, and approves every public release. There has been no third-party security audit. See the [AI collaboration statement](docs/ai-collaboration.en.md) for the division of work, the limits, and which features of the app use AI.
 
 ## Contributing
 

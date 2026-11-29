@@ -826,15 +826,32 @@ export function layoutDocument(pages: PageInput[]): DocumentLayout {
 
   // 表格的一列、圖裡並排的標籤：同一頁同一條水平線上有三段以上像格子的單行短文字——帶數字，或四個詞以內
   // （雙欄的內文同一高度最多兩段；內文被顯示公式隔開的半句「where γ denotes the minimum required …」不帶數字、詞也多）
-  const singleLine = (c: Candidate) => {
-    const words = c.seg.source.split(/\s+/).length;
-    return c.seg.bbox[3] - c.seg.bbox[1] < 1.8 * c.seg.size && words <= 8 && (words <= 4 || /\d/.test(c.seg.source));
+  // 比對只在同一頁的段落之間做，所以先依頁分組
+  const byPage = new Map<number, Candidate[]>();
+  for (const c of cands) {
+    const list = byPage.get(c.page);
+    if (list) list.push(c);
+    else byPage.set(c.page, [c]);
+  }
+  // 每一段只判斷一次；篇名併入下一段時段落的文字與方框會變，那一段的紀錄作廢（見下面的 `lineCache.delete`）
+  const lineCache = new Map<LayoutSegment, boolean>();
+  const singleLine = (c: Candidate): boolean => {
+    let v = lineCache.get(c.seg);
+    if (v === undefined) {
+      const words = c.seg.source.split(/\s+/).length;
+      v = c.seg.bbox[3] - c.seg.bbox[1] < 1.8 * c.seg.size && words <= 8 && (words <= 4 || /\d/.test(c.seg.source));
+      lineCache.set(c.seg, v);
+    }
+    return v;
   };
-  const inRow = (c: Candidate): boolean =>
-    singleLine(c) &&
-    cands.filter(
-      (d) => d.page === c.page && singleLine(d) && Math.abs(d.seg.bbox[3] - c.seg.bbox[3]) < 0.6 * c.seg.size,
-    ).length >= 3;
+  const inRow = (c: Candidate): boolean => {
+    if (!singleLine(c)) return false;
+    let n = 0;
+    for (const d of byPage.get(c.page) ?? []) {
+      if (singleLine(d) && Math.abs(d.seg.bbox[3] - c.seg.bbox[3]) < 0.6 * c.seg.size && ++n >= 3) return true;
+    }
+    return false;
+  };
 
   // 在欄內文字旁：正上方或正下方不遠處有一段像內文的長句（左緣對齊或置中對齊）。
   // 圖裡的標籤、座標軸的字旁邊沒有這種文字；欄裡的「where」、「Funding」這種短行有
@@ -844,6 +861,12 @@ export function layoutDocument(pages: PageInput[]): DocumentLayout {
     const letters = (t.match(/\p{L}/gu) ?? []).length;
     return t.length >= 60 && t.split(/\s+/).length >= 8 && letters >= 0.75 * compact && !isCaptionText(t) && !c.edge;
   });
+  const solidByPage = new Map<number, Candidate[]>();
+  for (const c of solid) {
+    const list = solidByPage.get(c.page);
+    if (list) list.push(c);
+    else solidByPage.set(c.page, [c]);
+  }
   /** 在註腳的位置：頁面下方三成以內，而且正下方沒有內文字級的段落。 */
   const footnote = (c: Candidate): boolean => {
     const [, vy0, , vy1] = pages[c.page]?.view ?? [0, 0, 0, 0];
@@ -864,8 +887,8 @@ export function layoutDocument(pages: PageInput[]): DocumentLayout {
   const beside = (c: Candidate, sameSize: boolean): boolean => {
     const [x0, y0, x1, y1] = c.seg.bbox;
     const sz = c.seg.size;
-    return solid.some((d) => {
-      if (d === c || d.page !== c.page) return false;
+    return (solidByPage.get(c.page) ?? []).some((d) => {
+      if (d === c) return false;
       if (sameSize && Math.abs(d.seg.size - sz) > 0.12 * sz) return false;
       const [dx0, dy0, dx1, dy1] = d.seg.bbox;
       const vgap = Math.max(dy0 - y1, y0 - dy1);
@@ -933,6 +956,7 @@ export function layoutDocument(pages: PageInput[]): DocumentLayout {
           Math.max(title.bbox[2], s.bbox[2]),
           Math.max(title.bbox[3], s.bbox[3]),
         ];
+        lineCache.delete(title);
         continue;
       }
     }

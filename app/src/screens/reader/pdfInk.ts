@@ -3,6 +3,7 @@
 
 import type * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { getStroke } from "perfect-freehand";
+import { fitDpr } from "./canvasBudget";
 
 /** 筆刷預設的紅（筆刷列的第一個顏色；匯出帶標註的 PDF 時，沒記顏色的筆跡也用它）。 */
 export const DEFAULT_PEN_COLOR = "#d93025";
@@ -36,9 +37,10 @@ export interface NewStroke {
   points: Array<[number, number]>;
 }
 
-/** 筆刷要用到的一頁：第幾頁（從 1 起算）、這一頁的畫布、座標換算。 */
+/** 筆刷要用到的一頁：第幾頁（從 1 起算）、頁框、這一頁的畫布、座標換算。 */
 export interface InkSlot {
   n: number;
+  box: HTMLElement;
   strokeCanvas: HTMLCanvasElement | null;
   viewport: pdfjs.PageViewport | null;
 }
@@ -59,19 +61,52 @@ export class InkLayer {
   private ink = new Map<number, InkStroke[]>();
   /** 剛畫完、還沒確認存好的筆跡。 */
   private pending = new Map<number, InkStroke[]>();
+  /** 已存好的筆跡算出來的輪廓（比例變了才作廢）：一次移動只重算正在畫的那一筆。 */
+  private outlines = new WeakMap<InkStroke, { key: string; path: Path2D }>();
 
   constructor(private readonly o: InkOptions) {}
 
-  /** 開（傳筆刷的樣子）或關（傳 `null`）筆刷。 */
-  setBrush(style: BrushStyle | null) {
+  /** 筆刷或橡皮擦開著。 */
+  get active(): boolean {
+    return this.brush !== null || this.eraser;
+  }
+
+  /** 開（傳筆刷的樣子）或關（傳 `null`）筆刷。`rendered` 是已經畫好的頁：開著時每一頁都要有畫布，關掉時沒有筆跡的頁把畫布還掉。 */
+  setBrush(style: BrushStyle | null, rendered: InkSlot[]) {
     this.brush = style;
     this.o.scroll.classList.toggle("brush-on", style !== null || this.eraser);
+    for (const slot of rendered) this.sync(slot);
   }
 
   /** 開關橡皮擦：開著時點到哪一筆就刪那一筆（畫筆暫時不畫）。 */
-  setEraser(on: boolean) {
+  setEraser(on: boolean, rendered: InkSlot[]) {
     this.eraser = on;
     this.o.scroll.classList.toggle("brush-on", this.brush !== null || on);
+    for (const slot of rendered) this.sync(slot);
+  }
+
+  /** 這一頁要不要有筆跡畫布：有筆跡、正在畫、或筆刷與橡皮擦開著才要（畫布的記憶體不小，沒用就不建）。 */
+  private wants(n: number): boolean {
+    return this.brush !== null || this.eraser || (this.ink.get(n)?.length ?? 0) > 0 || (this.pending.get(n)?.length ?? 0) > 0;
+  }
+
+  /** 照現在要不要：建畫布、拿掉畫布，有畫布就重畫。 */
+  sync(slot: InkSlot) {
+    const vp = slot.viewport;
+    if (!vp) return;
+    if (this.wants(slot.n)) {
+      if (!slot.strokeCanvas) {
+        const c = this.makeCanvas(slot, vp);
+        slot.box.appendChild(c);
+        slot.strokeCanvas = c;
+      }
+      this.draw(slot);
+    } else if (slot.strokeCanvas) {
+      slot.strokeCanvas.width = 0;
+      slot.strokeCanvas.height = 0;
+      slot.strokeCanvas.remove();
+      slot.strokeCanvas = null;
+    }
   }
 
   /**
@@ -90,7 +125,7 @@ export class InkLayer {
       if (keep.length > 0) this.pending.set(n, keep);
       else this.pending.delete(n);
     }
-    for (const slot of rendered) this.draw(slot);
+    for (const slot of rendered) this.sync(slot);
   }
 
   /** 畫面上一點（相對頁面左上角，CSS 像素）碰到哪一筆已存好的筆跡；沒有交回 `null`。 */
@@ -114,14 +149,18 @@ export class InkLayer {
   makeCanvas(slot: InkSlot, vp: pdfjs.PageViewport): HTMLCanvasElement {
     const c = document.createElement("canvas");
     c.className = "stroke-layer";
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    c.width = Math.floor(vp.width * dpr);
-    c.height = Math.floor(vp.height * dpr);
+    // 像素比上限 2，像素總數和頁面畫布共用同一個上限
+    const size = fitDpr(vp.width, vp.height, Math.min(window.devicePixelRatio || 1, 2));
+    c.width = size.width;
+    c.height = size.height;
     c.style.width = `${vp.width}px`;
     c.style.height = `${vp.height}px`;
     let current: InkStroke | null = null;
+    // 手指按下時量一次畫布在畫面上的位置（畫的時候頁面不會動）；一格之內來好幾個點只畫一次
+    let rect = c.getBoundingClientRect();
+    let raf = 0;
     const pdfPoint = (e: PointerEvent): [number, number] => {
-      const r = c.getBoundingClientRect();
+      const r = rect;
       const [x, y] = vp.convertToPdfPoint(
         ((e.clientX - r.left) / r.width) * vp.width,
         ((e.clientY - r.top) / r.height) * vp.height,
@@ -147,6 +186,7 @@ export class InkLayer {
       if (!this.brush) return;
       e.preventDefault();
       c.setPointerCapture(e.pointerId);
+      rect = c.getBoundingClientRect();
       current = {
         id: "",
         page: slot.n - 1,
@@ -163,12 +203,20 @@ export class InkLayer {
     c.addEventListener("pointermove", (e) => {
       if (!current) return;
       current.points.push(pdfPoint(e));
-      this.draw(slot);
+      if (!raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          this.draw(slot);
+        });
+      }
     });
     c.addEventListener("pointerup", () => {
       const done = current;
       current = null;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
       if (!done) return;
+      this.draw(slot);
       const saving = this.o.onStroke?.({
         pageIndex: done.page,
         color: done.color,
@@ -183,6 +231,8 @@ export class InkLayer {
     c.addEventListener("pointercancel", () => {
       drop();
       current = null;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
       this.draw(slot);
     });
     return c;
@@ -196,34 +246,49 @@ export class InkLayer {
     const ctx = c.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, c.width, c.height);
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
     const k = c.width / vp.width; // 畫布像素對 CSS 像素
-    const all = [...(this.ink.get(slot.n) ?? []), ...(this.pending.get(slot.n) ?? [])];
-    for (const st of all) {
-      // 存的是原始的點（頁面座標）；畫的時候才用 perfect-freehand 算成平滑、有粗細變化的輪廓
-      const pts = st.points.map(([px, py]) => {
-        const [x, y] = vp.convertToViewportPoint(px, py) as [number, number];
-        return [x * k, y * k] as [number, number];
-      });
-      const outline = getStroke(pts, {
-        size: Math.max(1.5, st.width * vp.scale * k),
-        thinning: 0.5,
-        smoothing: 0.5,
-        streamline: 0.5,
-        simulatePressure: true,
-      });
-      ctx.globalAlpha = st.opacity;
-      ctx.fillStyle = st.color;
-      ctx.beginPath();
-      outline.forEach(([x, y], i) => {
-        if (i === 0) ctx.moveTo(x ?? 0, y ?? 0);
-        else ctx.lineTo(x ?? 0, y ?? 0);
-      });
-      ctx.closePath();
-      ctx.fill();
-    }
+    const key = `${vp.scale}|${k}|${vp.rotation}`;
+    for (const st of this.ink.get(slot.n) ?? []) this.fill(ctx, st, this.outline(st, vp, k, key));
+    // 正在畫的與剛畫完還沒存好的：點還會變，每次重算
+    for (const st of this.pending.get(slot.n) ?? []) this.fill(ctx, st, this.build(st, vp, k));
     ctx.globalAlpha = 1;
+  }
+
+  private fill(ctx: CanvasRenderingContext2D, st: InkStroke, path: Path2D) {
+    ctx.globalAlpha = st.opacity;
+    ctx.fillStyle = st.color;
+    ctx.fill(path);
+  }
+
+  /** 已存好的筆跡的輪廓：比例與畫布像素比沒變就用算過的。 */
+  private outline(st: InkStroke, vp: pdfjs.PageViewport, k: number, key: string): Path2D {
+    const hit = this.outlines.get(st);
+    if (hit && hit.key === key) return hit.path;
+    const path = this.build(st, vp, k);
+    this.outlines.set(st, { key, path });
+    return path;
+  }
+
+  /** 存的是原始的點（頁面座標）；畫的時候才用 perfect-freehand 算成平滑、有粗細變化的輪廓。 */
+  private build(st: InkStroke, vp: pdfjs.PageViewport, k: number): Path2D {
+    const pts = st.points.map(([px, py]) => {
+      const [x, y] = vp.convertToViewportPoint(px, py) as [number, number];
+      return [x * k, y * k] as [number, number];
+    });
+    const outline = getStroke(pts, {
+      size: Math.max(1.5, st.width * vp.scale * k),
+      thinning: 0.5,
+      smoothing: 0.5,
+      streamline: 0.5,
+      simulatePressure: true,
+    });
+    const path = new Path2D();
+    outline.forEach(([x, y], i) => {
+      if (i === 0) path.moveTo(x ?? 0, y ?? 0);
+      else path.lineTo(x ?? 0, y ?? 0);
+    });
+    path.closePath();
+    return path;
   }
 }
 

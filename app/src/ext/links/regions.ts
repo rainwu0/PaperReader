@@ -2,7 +2,7 @@
 
 import type { PageRegion, PageRegionProvider, RegionCard } from "../types";
 import { linksApi, type EntryView, type LinksView } from "./api";
-import { findMarkers } from "./markers";
+import { entryByNumber, findMarkers } from "./markers";
 import { s } from "./strings";
 
 /** 一篇的參考文獻與連結：同一篇的幾頁共用一次查詢，過一陣子再查（文獻資訊裡改了判斷之後）。 */
@@ -37,9 +37,10 @@ export const pageRegions: PageRegionProvider = {
     if (!view || signal.aborted || view.entries.length === 0) return [];
     const { numbered, authorYear } = findMarkers(input.items, input.page, view.entries);
     const out: PageRegion[] = [];
+    const byNumber = numbered.length > 0 ? entryByNumber(view.entries) : null;
     for (const m of numbered) {
       const items = m.numbers.flatMap((n) => {
-        const e = view.entries.find((x) => x.number === n);
+        const e = byNumber?.get(n);
         return e ? [itemOf(e)] : [];
       });
       if (items.length > 0) out.push({ bbox: m.bbox, card: { title: m.text, items } });

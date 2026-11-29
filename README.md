@@ -25,6 +25,7 @@ PaperReader 把文獻庫放在你自己的裝置上，存成一般的資料夾�
 - [從原始碼建置](#從原始碼建置)
 - [隱私](#隱私)
 - [文件](#文件)
+- [AI 協作聲明](#ai-協作聲明)
 - [參與](#參與)
 - [授權](#授權)
 
@@ -163,12 +164,17 @@ pwsh -NoProfile -File app/scripts/check.ps1
 | [設計理念](docs/設計理念.md) | 資料以檔案為本、一台裝置就完整、可換的產生方法、外掛 |
 | [文獻庫格式](docs/格式/文獻庫.md) | 資料夾、`paper.json`、材料、閱讀紀錄、筆記檔、`ink.json`、`references.json` 的欄位與相容規則（0.x 期間可能變） |
 | [隱私說明](docs/privacy.md)（[English](docs/privacy.en.md)） | 資料存在哪裡、什麼時候連網、送出什麼 |
+| [AI 協作聲明](docs/ai-collaboration.md)（[English](docs/ai-collaboration.en.md)） | 人與 AI 的分工、這代表什麼、應用裡哪些功能用到 AI |
 
 **程式文件**
 
 | 文件 | 內容 |
 |---|---|
 | [`app/README.md`](app/README.md) | 程式的組織、檢查與工具版本 |
+
+## AI 協作聲明
+
+PaperReader 由一位人類開發者主導，程式、測試與文件主要由 AI 模型（Anthropic 的 Claude，透過 Claude Code）撰寫。人決定方向與取捨、在真的手機上驗收、同意每一次對外發布；沒有經過第三方的安全稽核。分工、限制與應用裡用到 AI 的功能，見[AI 協作聲明](docs/ai-collaboration.md)。
 
 ## 參與
 

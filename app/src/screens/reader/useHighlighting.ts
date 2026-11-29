@@ -173,7 +173,7 @@ export function useHighlighting(o: {
       const view = viewRef.current;
       if (!view) return;
       const box = "bbox" in at ? at : await view.paragraphAt(at.x, at.y);
-      const cap = box ? view.captureBox(box.page, box.bbox) : null;
+      const cap = box ? await view.captureBox(box.page, box.bbox) : null;
       if (!cap) {
         setToast(t("reader.highlight.noParagraph"));
         return;
@@ -271,13 +271,13 @@ export function useHighlighting(o: {
   };
 
   /** 「短評」工具：有選字就劃線並寫短評（選字工具列的「短評」同）；沒有選字就用這一頁頁首附近的第一行當依據。 */
-  const commentTool = () => {
+  const commentTool = async () => {
     if (!o.canMark) {
       setToast(t("reader.highlight.translationNote"));
       return;
     }
     const view = viewRef.current;
-    const cap = selection ?? view?.captureSelection() ?? view?.firstVisibleLine() ?? null;
+    const cap = selection ?? view?.captureSelection() ?? (await view?.firstVisibleLine()) ?? null;
     if (!cap) {
       setToast(t("reader.highlight.noText"));
       return;

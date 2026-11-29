@@ -129,14 +129,55 @@ const PAREN_ITEM = new RegExp(
 // 句中的：「Zhao et al. (2024)」
 const NARRATIVE = new RegExp(String.raw`(${NAME})(?:\s+(?:et\s+al\.?|(?:and|&)\s+${NAME}))?\s+\((${YEAR})\)`, "gu");
 
-/** 作者年份式的候選：條目原文以那個姓開頭、含那個年份的，最多 3 條。 */
-function authorYearCandidates(entries: readonly MarkerEntry[], surname: string, year: string): number[] {
+/** 一份清單的作者年份索引：每一條的折疊文字只算一次，依第一個字分桶。 */
+interface FoldedEntries {
+  /** 建立索引時每一條的原文；清單被改過就重建。 */
+  raw: string[];
+  /** 折疊後去掉開頭空白的條目文字。 */
+  folded: string[];
+  /** 折疊文字的第一個字 → 條目序（由小到大）。 */
+  byFirst: Map<string, number[]>;
+}
+
+const foldedCache = new WeakMap<readonly MarkerEntry[], FoldedEntries>();
+
+function foldedEntries(entries: readonly MarkerEntry[]): FoldedEntries {
+  const hit = foldedCache.get(entries);
+  if (hit && hit.raw.length === entries.length && hit.raw.every((t, i) => t === entries[i]?.text)) return hit;
+  const raw = entries.map((e) => e.text);
+  const folded = raw.map((t) => fold(t).trimStart());
+  const byFirst = new Map<string, number[]>();
+  folded.forEach((t, i) => {
+    const first = t.charAt(0);
+    const bucket = byFirst.get(first);
+    if (bucket) bucket.push(i);
+    else byFirst.set(first, [i]);
+  });
+  const built = { raw, folded, byFirst };
+  foldedCache.set(entries, built);
+  return built;
+}
+
+/** 作者年份式的候選：條目原文以那個姓開頭、含那個年份的，最多 3 條（條目序由小到大）。 */
+function authorYearCandidates(index: FoldedEntries, surname: string, year: string): number[] {
   const s = fold(surname);
   const y = year.slice(0, 4);
+  // 以那個姓開頭的條目，第一個字一定相同；空字串是任何條目的開頭
+  const pool = s === "" ? index.folded.map((_, i) => i) : (index.byFirst.get(s.charAt(0)) ?? []);
   const out: number[] = [];
-  entries.forEach((e, i) => {
-    if (out.length < 3 && fold(e.text).trimStart().startsWith(s) && e.text.includes(y)) out.push(i);
-  });
+  for (const i of pool) {
+    if (index.folded[i]?.startsWith(s) && index.raw[i]?.includes(y)) {
+      out.push(i);
+      if (out.length === 3) break;
+    }
+  }
+  return out;
+}
+
+/** 編號 → 條目：同一個編號出現多次時留第一條。 */
+export function entryByNumber<T extends { number: number | null }>(entries: readonly T[]): Map<number, T> {
+  const out = new Map<number, T>();
+  for (const e of entries) if (e.number !== null && !out.has(e.number)) out.set(e.number, e);
   return out;
 }
 
@@ -152,6 +193,8 @@ export function findMarkers(
 ): { numbered: NumberMarker[]; authorYear: AuthorYearMarker[] } {
   const numbers = new Set(entries.flatMap((e) => (e.number === null ? [] : [e.number])));
   const entryPages = new Set(entries.map((e) => e.page));
+  const hasUnnumbered = entries.some((e) => e.number === null);
+  let index: FoldedEntries | null = null;
   const numbered: NumberMarker[] = [];
   const authorYear: AuthorYearMarker[] = [];
   for (const glyphs of textLines(items)) {
@@ -178,7 +221,7 @@ export function findMarkers(
         if (bbox) numbered.push({ bbox, text: m[0], numbers: nums });
       }
     }
-    if (entries.some((e) => e.number === null)) {
+    if (hasUnnumbered) {
       for (const m of text.matchAll(/\(([^()]{3,200})\)/g)) {
         let from = (m.index ?? 0) + 1;
         for (const part of (m[1] ?? "").split(";")) {
@@ -186,14 +229,16 @@ export function findMarkers(
           const start = from + (part.length - part.trimStart().length);
           from += part.length + 1;
           if (!p) continue;
-          const cands = authorYearCandidates(entries, p[1] ?? "", p[2] ?? "");
+          index ??= foldedEntries(entries);
+          const cands = authorYearCandidates(index, p[1] ?? "", p[2] ?? "");
           const bbox = unionBox(line.slice(start, start + part.trim().length));
           if (cands.length > 0 && bbox) authorYear.push({ bbox, text: part.trim(), candidates: cands });
         }
       }
       for (const m of text.matchAll(NARRATIVE)) {
         const at = m.index ?? 0;
-        const cands = authorYearCandidates(entries, m[1] ?? "", m[2] ?? "");
+        index ??= foldedEntries(entries);
+        const cands = authorYearCandidates(index, m[1] ?? "", m[2] ?? "");
         const bbox = unionBox(line.slice(at, at + m[0].length));
         if (cands.length > 0 && bbox) authorYear.push({ bbox, text: m[0], candidates: cands });
       }
