@@ -4,7 +4,7 @@
 // 材料的開啟、捲動、縮放仍由閱讀畫面與 `PdfView` 管；這裡只決定去哪裡。
 
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { api, kindOf, type Material } from "../../api";
+import { api, kindOf, type Material, type PdfBuildScope } from "../../api";
 import { FORM_OVERLAY, isGeneratedPdf, ROLE_TRANSLATION, sourcePdf } from "../../api/types";
 import { hasPageRegions, pageRegionsFor } from "../../ext/pageRegions";
 import type { RegionCard } from "../../ext/types";
@@ -50,6 +50,7 @@ export interface PopState {
 
 export function useReaderViews(o: {
   paperId: string;
+  pdfScope: PdfBuildScope;
   nav: Nav;
   sheets: SheetKind[];
   materials: Material[];
@@ -92,7 +93,7 @@ export function useReaderViews(o: {
     window.addEventListener(MATERIALS_CHANGED, on);
     return () => window.removeEventListener(MATERIALS_CHANGED, on);
   }, [paperId, reloadOverlay]);
-  const rebuild = useRebuild(paperId, overlayMat?.id, doc, materials);
+  const rebuild = useRebuild(o.pdfScope, paperId, overlayMat?.id, doc, materials);
   const [rebuildDismissed, setRebuildDismissed] = useState(false);
   // 這份 PDF 的版面和譯文的原文相同（原文本身，或由這份譯文產生的譯本 PDF）：段落的方框對得上
   const sameLayout =

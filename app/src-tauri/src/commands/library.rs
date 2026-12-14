@@ -99,13 +99,19 @@ pub async fn library_move_to_shared(
     translating: State<'_, JobSlot<JobStatus>>,
     digesting: State<'_, DigestSlot>,
 ) -> ApiResult<MoveOutcome> {
-    let running = translating
+    if digesting
         .status()
         .is_some_and(|s| s.state() == JobState::Running)
-        || digesting
-            .status()
-            .is_some_and(|s| s.state() == JobState::Running);
-    if running {
+    {
+        return Err(ApiError::new(
+            ErrorKind::DigestBusy,
+            "digest is still active",
+        ));
+    }
+    if translating
+        .status()
+        .is_some_and(|s| s.state() == JobState::Running)
+    {
         return Err(ApiError::new(ErrorKind::TranslateBusy, "a job is running"));
     }
     let info = app.paperreader().storage_info().await?;

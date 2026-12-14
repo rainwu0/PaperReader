@@ -16,10 +16,10 @@ import { deferPerPaper } from "./perPaperApp";
 const TIMEOUT_MS = 8000;
 
 /** 補上篇名與作者。有補上交回 `true`。 */
-export function fillFromPdfInfo(paperId: string, fileName: string): Promise<boolean> {
+export function fillFromPdfInfo(paperId: string, fileName: string, isCurrent: () => boolean): Promise<boolean> {
   const run = (async () => {
     try {
-      return await Promise.race([fill(paperId, fileName), timeout(TIMEOUT_MS, false)]);
+      return await Promise.race([fill(paperId, fileName, isCurrent), timeout(TIMEOUT_MS, false)]);
     } catch {
       return false;
     }
@@ -32,10 +32,10 @@ function timeout<T>(ms: number, value: T): Promise<T> {
   return new Promise((resolve) => window.setTimeout(() => resolve(value), ms));
 }
 
-async function fill(paperId: string, fileName: string): Promise<boolean> {
+async function fill(paperId: string, fileName: string, isCurrent: () => boolean): Promise<boolean> {
   const detail = await api.getPaper(paperId);
   const source = sourcePdf(detail.paper.materials);
-  if (!source) return false;
+  if (!source || !isCurrent()) return false;
   // 只在還是剛加入時的樣子（篇名是檔名、沒有作者）才補；使用者已經改過的不動
   const bib = detail.paper.bib;
   const stillDefault = (bib.title ?? "") === nameWithoutPdf(fileName) && bib.authors.length === 0;
@@ -45,8 +45,9 @@ async function fill(paperId: string, fileName: string): Promise<boolean> {
     withPdf(paperId, source.id, async (pdf) => {
       const meta = await pdf.getMetadata();
       return (meta.info ?? {}) as { Title?: unknown; Author?: unknown };
-    }),
+    }, () => !isCurrent()),
   );
+  if (!info || !isCurrent()) return false;
   const title = usableTitle(typeof info.Title === "string" ? info.Title : null, fileName);
   const authors = usableAuthors(typeof info.Author === "string" ? info.Author : null);
   if (title === null && authors.length === 0) return false;

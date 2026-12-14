@@ -34,11 +34,13 @@ export const MAX_READ = 16 * CHUNK;
 const RETRY_MS = 400;
 
 /** 讀原文的 [begin, end)：超過一次的上限就拆成幾段依序讀，接成一塊。檔案比預期短時讀到檔尾為止。 */
-export async function readRange(paperId: string, materialId: string, begin: number, end: number): Promise<Uint8Array> {
+export async function readRange(paperId: string, materialId: string, begin: number, end: number, cancelled?: () => boolean): Promise<Uint8Array> {
+  if (cancelled?.()) throw new Error("stopped");
   if (end - begin <= MAX_READ) return new Uint8Array(await api.readMaterialRange(paperId, materialId, begin, end - begin));
   const out = new Uint8Array(end - begin);
   let got = 0;
   for (let at = begin; at < end; at += MAX_READ) {
+    if (cancelled?.()) throw new Error("stopped");
     const part = new Uint8Array(await api.readMaterialRange(paperId, materialId, at, Math.min(MAX_READ, end - at)));
     out.set(part, at - begin);
     got += part.length;
@@ -66,6 +68,7 @@ export class MaterialRangeTransport extends pdfjs.PDFDataRangeTransport {
     private readonly materialId: string,
     length: number,
     initial: Uint8Array,
+    private readonly cancelled?: () => boolean,
   ) {
     super(length, initial);
     this.failure = new Promise<never>((_, reject) => {
@@ -94,11 +97,13 @@ export class MaterialRangeTransport extends pdfjs.PDFDataRangeTransport {
   }
 
   private async read(begin: number, end: number): Promise<Uint8Array> {
+    const stopped = () => this.dead || !!this.cancelled?.();
     try {
-      return await readRange(this.paperId, this.materialId, begin, end);
-    } catch {
+      return await readRange(this.paperId, this.materialId, begin, end, stopped);
+    } catch (e) {
+      if (stopped()) throw e;
       await new Promise((r) => setTimeout(r, RETRY_MS));
-      return readRange(this.paperId, this.materialId, begin, end);
+      return readRange(this.paperId, this.materialId, begin, end, stopped);
     }
   }
 
@@ -208,9 +213,9 @@ export async function unlessStopped<T>(
  * 開始載入一份原文（先讀開頭一段，其餘由 PDF.js 需要時再要）。呼叫的人要等 `opened`，用完呼叫 `closePdf`。
  * `forReading`：開來讀（閱讀畫面）的才用硬體畫布與繪製 worker；開一下就關的（封面、篇名、產生時分段）不用。
  */
-export async function startPdf(paperId: string, materialId: string, size: number, forReading = false): Promise<PdfSource> {
+export async function startPdf(paperId: string, materialId: string, size: number, forReading = false, cancelled?: () => boolean): Promise<PdfSource> {
   const head = new Uint8Array(await api.readMaterialRange(paperId, materialId, 0, Math.min(size, CHUNK)));
-  const transport = new MaterialRangeTransport(paperId, materialId, size, head);
+  const transport = new MaterialRangeTransport(paperId, materialId, size, head, cancelled);
   const task = pdfjs.getDocument({
     range: transport,
     rangeChunkSize: CHUNK,
@@ -262,11 +267,14 @@ export async function withPdf<T>(
   work: PdfWork<T>,
   cancelled?: () => boolean,
 ): Promise<T | null> {
+  if (cancelled?.()) return null;
   const size = await api.materialSize(paperId, materialId);
-  const src = await startPdf(paperId, materialId, size);
+  if (cancelled?.()) return null;
+  const src = await startPdf(paperId, materialId, size, false, cancelled);
   try {
+    if (cancelled?.()) return null;
     const pdf = cancelled ? await unlessStopped(src.opened, src, cancelled) : await src.opened;
-    return pdf ? await work(pdf, src) : null;
+    return pdf && !cancelled?.() ? await work(pdf, src) : null;
   } finally {
     await closePdf(src).catch(() => {});
   }

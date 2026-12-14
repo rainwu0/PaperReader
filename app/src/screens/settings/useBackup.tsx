@@ -4,10 +4,11 @@
 // 從備份檔還原：確認面板（目前的文獻庫是空的：「建立文獻庫」；不是空的：「做出新的、換過去、目前的原樣留著」）
 // → 選檔 → 忙碌提示 → 結果面板（不是空的才提示原本的還在）。出錯用 App 的訊息面板（`notify`）說。
 // 面板都是導覽堆疊的一層（`nav.ts`），返回鍵先關掉它。忙碌時攔住返回，不讓使用者在中途離開。
-// 離開設定畫面之後才做完的事，只更新目錄，不再開面板（那時面板已沒有畫面可以掛）。
+// 匯出的結果只在原畫面仍在時顯示。還原的結果則交由新文獻庫接手後的設定畫面顯示。
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, kindOf, type ExportResult, type RestoreResult } from "../../api";
+import { flushSync } from "react-dom";
+import { api, kindOf, type ExportResult, type LibraryStatus, type RestoreResult, type RestoreTarget } from "../../api";
 import { useAlive } from "../../hooks";
 import type { Nav, SheetKind } from "../../nav";
 import { errorDetail, errorMessage, t, type StringKey } from "../../strings";
@@ -51,15 +52,17 @@ type Notify = (title: string, message: string, more?: NoticeMore) => void;
 export function useBackup(
   nav: Nav,
   sheet: SheetKind | null,
-  refresh: () => Promise<void>,
+  refresh: (receipt: RestoreResult) => Promise<void>,
+  status: LibraryStatus | null,
   libraryEmpty: boolean,
   notify: Notify,
+  restored: RestoreResult | null,
 ): BackupUi {
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
   const alive = useAlive();
   const [exported, setExported] = useState<ExportResult | null>(null);
-  const [restored, setRestored] = useState<RestoreResult | null>(null);
+  const [target, setTarget] = useState<RestoreTarget | null>(null);
   const { setGuard } = nav;
 
   // 忙碌時攔住返回（含系統返回鍵）：匯出或還原做到一半不能離開
@@ -95,23 +98,32 @@ export function useBackup(
 
   const startRestore = () => {
     if (busyRef.current) return;
+    // 清單空不等於還沒建庫。讓確認畫面與送給原生的目的地始終是同一份。
+    if (status?.state === "not_created" && !status.storage && !status.path && !status.openingId) {
+      setTarget({ openingId: null, storageIfNone: status.allFilesAccess ? "shared" : "private" });
+    } else if ((status?.state === "ready" || status?.state === "read_only") && status.openingId) {
+      setTarget({ openingId: status.openingId, storageIfNone: null });
+    } else {
+      const key = status?.state === "missing" ? "settings.library.missing" :
+        status?.state === "access_lost" ? "settings.library.lost" : "error.StaleLibrary";
+      notify(t("backup.restore.failed.title"), t(key));
+      return;
+    }
     nav.push({ name: "sheet", kind: "restoreConfirm" });
   };
 
   const runRestore = async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || !target) return;
     busyRef.current = true;
     setBusy(t("backup.restore.busy"));
     await nav.back(); // 關掉確認面板
     try {
-      const r = await api.restoreBackupFromPicker();
+      const r = await api.restoreBackupFromPicker(target);
       if (r.cancelled) return;
-      // 文獻庫已經換成還原出來的那個：先更新目錄，再說明結果
-      await refresh().catch(() => {});
-      if (alive.current) {
-        setRestored(r);
-        nav.push({ name: "sheet", kind: "backupResult" });
-      }
+      // 在清掉忙碌提示前就卸除整個舊畫面。回執由新文獻庫讀好之後的設定頁顯示。
+      flushSync(() => {
+        void refresh(r);
+      });
     } catch (e) {
       if (alive.current) fail("backup.restore.failed.title", e);
     } finally {
@@ -159,7 +171,7 @@ export function useBackup(
           </DeliverSheet>
         ) : null}
 
-        {sheet === "restoreConfirm" ? (
+        {sheet === "restoreConfirm" && target ? (
           <ConfirmSheet
             key="restoreConfirm"
             open
@@ -168,7 +180,11 @@ export function useBackup(
             onConfirm={() => void runRestore()}
             onCancel={close}
           >
-            <p>{t(libraryEmpty ? "backup.confirm.bodyEmpty" : "backup.confirm.body")}</p>
+            <p>{t(target.storageIfNone || libraryEmpty ? "backup.confirm.bodyEmpty" : "backup.confirm.body")}</p>
+            {target.storageIfNone ? (
+              <p>{t("settings.library.location")}：{t(target.storageIfNone === "private" ? "settings.library.private" : "settings.library.shared")}</p>
+            ) : null}
+            {target.storageIfNone === "private" ? <p>{t("settings.library.privateNote")}</p> : null}
             <p className="muted small">{t("backup.confirm.time")}</p>
           </ConfirmSheet>
         ) : null}

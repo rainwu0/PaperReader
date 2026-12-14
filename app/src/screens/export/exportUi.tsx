@@ -10,6 +10,7 @@ import {
   type BibFormat,
   type CitationStyle,
   type ErrorKind,
+  type InkReader,
   type ExportFile,
   type InterchangeFormat,
   type Material,
@@ -61,7 +62,7 @@ function ReadySheet(props: { ready: Ready; onClose: () => void; children?: React
  * 一篇文獻的匯出與列印。`materialId` 是目前在看的 PDF（沒給就是原文）；`overlayId` 是目前在看的譯文
  * （沒給就是最後一份）：匯出譯本、給翻譯軟體（XLIFF、TMX）都用它。
  */
-export function ExportSheet(props: { paperId: string; materialId?: string; overlayId?: string; onClose: () => void }) {
+export function ExportSheet(props: { ink: InkReader; paperId: string; materialId?: string; overlayId?: string; onClose: () => void }) {
   const { paperId } = props;
   const [materials, setMaterials] = useState<Material[] | null>(null);
   const [title, setTitle] = useState("");
@@ -126,18 +127,23 @@ export function ExportSheet(props: { paperId: string; materialId?: string; overl
 
   const annotated = () =>
     prepare(async () => {
-      const built = await buildAnnotatedPdf(paperId, pdfId ?? "").catch((e: unknown) => {
+      const built = await buildAnnotatedPdf(props.ink, paperId, pdfId ?? "").catch((e: unknown) => {
         if (e instanceof AppError) throw e;
         throw new PdfError();
       });
+      props.ink.assertCurrent();
       const file = await api.exportPutBytes(`${title.trim() || "paper"}-標註.pdf`, built.bytes);
+      props.ink.assertCurrent();
       return {
         file,
         summary: [t("export.ready.annotatedSummary", { highlights: built.highlights, strokes: built.strokes })],
         canPrint: true,
         makePrintFile: async () => {
-          const flat = await buildAnnotatedPdf(paperId, pdfId ?? "", { flatten: true });
-          return api.exportPutBytes(`${title.trim() || "paper"}-列印.pdf`, flat.bytes);
+          const flat = await buildAnnotatedPdf(props.ink, paperId, pdfId ?? "", { flatten: true });
+          props.ink.assertCurrent();
+          const print = await api.exportPutBytes(`${title.trim() || "paper"}-列印.pdf`, flat.bytes);
+          props.ink.assertCurrent();
+          return print;
         },
       };
     });

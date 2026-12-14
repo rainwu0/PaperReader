@@ -5,7 +5,7 @@
 // 擦的與清掉的畫回去（代號是新的；核心沒有「放回一筆」，畫回去是新加一筆）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Stroke } from "../../api";
+import type { InkScope, Stroke } from "../../api";
 import { lastOnPage, remapIds, type InkAction } from "./inkHistory";
 import type { NewStroke } from "./pdfView";
 
@@ -26,7 +26,7 @@ export interface InkState {
 }
 
 /** `onFailed`：寫不進去（之後會重讀檔案，畫面回到檔案裡的樣子）。 */
-export function useInk(paperId: string, onFailed: () => void): InkState {
+export function useInk(paperId: string, ink: InkScope, onFailed: () => void): InkState {
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const strokesRef = useRef(strokes);
   useEffect(() => {
@@ -40,26 +40,28 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
 
   const load = useCallback(async () => {
     try {
-      setStrokes((await api.readInk(paperId)).strokes);
+      const doc = await ink.readInk(paperId);
+      if (ink.isCurrent()) setStrokes(doc.strokes);
     } catch {
       // 讀不懂的 ink.json 由「檢查」列出；這裡就沒有筆跡可畫
-      setStrokes([]);
+      if (ink.isCurrent()) setStrokes([]);
     }
-  }, [paperId]);
+  }, [ink, paperId]);
   useEffect(() => {
     history.current = [];
     void load();
   }, [load]);
 
   const failed = useCallback(() => {
+    if (!ink.isCurrent()) return;
     failedRef.current();
     void load();
-  }, [load]);
+  }, [ink, load]);
 
   const add = useCallback(
     async (material: string, st: NewStroke) => {
       try {
-        const saved = await api.addStroke(paperId, {
+        const saved = await ink.addStroke(paperId, {
           material,
           page_index: st.pageIndex,
           color: st.color,
@@ -67,27 +69,29 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
           opacity: st.opacity,
           points: st.points,
         });
+        if (!ink.isCurrent()) return;
         setStrokes((list) => [...list, saved]);
         history.current.push({ kind: "draw", material, page: saved.page, id: saved.id });
       } catch {
         failed();
       }
     },
-    [paperId, failed],
+    [ink, paperId, failed],
   );
 
   const erase = useCallback(
     async (id: string) => {
       const stroke = strokesRef.current.find((s) => s.id === id);
       try {
-        await api.deleteStroke(paperId, id);
+        await ink.deleteStroke(paperId, id);
+        if (!ink.isCurrent()) return;
         setStrokes((list) => list.filter((s) => s.id !== id));
         if (stroke) history.current.push({ kind: "erase", material: stroke.material, page: stroke.page, stroke });
       } catch {
         failed();
       }
     },
-    [paperId, failed],
+    [ink, paperId, failed],
   );
 
   /** 把幾筆畫回去（新的代號），清單裡指著舊代號的改指新的。 */
@@ -95,7 +99,7 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
     const ids = new Map<string, string>();
     const added: Stroke[] = [];
     for (const s of list) {
-      const saved = await api.addStroke(paperId, {
+      const saved = await ink.addStroke(paperId, {
         material: s.material,
         page_index: s.page,
         color: s.color,
@@ -103,6 +107,7 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
         opacity: s.opacity,
         points: s.points,
       });
+      if (!ink.isCurrent()) return;
       ids.set(s.id, saved.id);
       added.push(saved);
     }
@@ -113,7 +118,8 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
   const apply = async (step: InkStep) => {
     try {
       if (step.kind === "draw") {
-        await api.deleteStroke(paperId, step.id);
+        await ink.deleteStroke(paperId, step.id);
+        if (!ink.isCurrent()) return;
         setStrokes((list) => list.filter((s) => s.id !== step.id));
       } else if (step.kind === "erase") await redraw([step.stroke]);
       else await redraw(step.strokes);
@@ -142,7 +148,8 @@ export function useInk(paperId: string, onFailed: () => void): InkState {
     const gone = strokesRef.current.filter((s) => s.material === material && s.page === pageIndex);
     if (gone.length === 0) return null;
     try {
-      await api.clearInkPage(paperId, material, pageIndex);
+      await ink.clearInkPage(paperId, material, pageIndex);
+      if (!ink.isCurrent()) return null;
       setStrokes((list) => list.filter((s) => !(s.material === material && s.page === pageIndex)));
       const step: InkStep = { kind: "clear", material, page: pageIndex, strokes: gone };
       history.current.push(step);

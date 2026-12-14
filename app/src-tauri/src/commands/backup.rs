@@ -57,6 +57,7 @@ pub async fn export_backup_file(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
+    pub opening_id: Option<String>,
     pub cancelled: bool,
     /// 讀進來的是備份檔（`backup`）還是同步包（`sync`）。
     pub kind: Option<ArchiveKind>,
@@ -74,6 +75,7 @@ pub struct RestoreResult {
 impl RestoreResult {
     fn cancelled() -> RestoreResult {
         RestoreResult {
+            opening_id: None,
             cancelled: true,
             kind: None,
             files: 0,
@@ -101,25 +103,60 @@ pub async fn pick_one(app: &AppHandle) -> ApiResult<Option<PathBuf>> {
     }
 }
 
+enum PickMode {
+    Restore {
+        opening_id: Option<String>,
+        storage_if_none: Option<Storage>,
+    },
+    Join(Option<Storage>),
+}
+
 /// 選檔 → 放出來（`accept_sync` 時同步包也收）→ 換過去。失敗時目前的文獻庫維持原樣。
 async fn place_from_picker(
     app: AppHandle,
     state: &AppState,
-    storage: Option<Storage>,
-    accept_sync: bool,
+    mode: PickMode,
     command: &'static str,
 ) -> ApiResult<RestoreResult> {
     let info = app.paperreader().storage_info().await?;
+    let (plan, storage) = match mode {
+        PickMode::Join(storage) => (None, storage),
+        PickMode::Restore {
+            opening_id,
+            storage_if_none,
+        } => {
+            let before = info.clone();
+            let plan = state
+                .run(command, move |s| {
+                    s.prepare_restore(&before, opening_id.as_deref(), storage_if_none)
+                })
+                .await?;
+            (Some(plan), None)
+        }
+    };
     let Some(temp) = pick_one(&app).await? else {
         return Ok(RestoreResult::cancelled());
     };
     let picks = picks_dir(std::path::Path::new(&info.cache_dir));
+    // 選檔期間授權與儲存裝置都可能改變。重查失敗也要走 remove_pick。
+    let after = if plan.is_some() {
+        app.paperreader()
+            .storage_info()
+            .await
+            .map_err(ApiError::from)
+    } else {
+        Ok(info)
+    };
     state
         .run(command, move |s| {
-            let result = s.place_archive(&temp, &info, storage, accept_sync);
+            let result = after.and_then(|current| match plan {
+                Some(plan) => s.restore_prepared(&temp, &current, plan),
+                None => s.place_archive(&temp, &current, storage, true),
+            });
             remove_pick(&temp, &picks);
             let placed = result?;
             Ok(RestoreResult {
+                opening_id: Some(placed.opening_id),
                 cancelled: false,
                 kind: Some(placed.kind),
                 files: placed.report.files,
@@ -138,9 +175,14 @@ async fn place_from_picker(
 pub async fn restore_backup_from_picker(
     app: AppHandle,
     state: State<'_, AppState>,
+    opening_id: Option<String>,
+    storage_if_none: Option<Storage>,
 ) -> ApiResult<RestoreResult> {
-    state.require_lib().await?;
-    place_from_picker(app, &state, None, false, "restore_backup_from_picker").await
+    let mode = PickMode::Restore {
+        opening_id,
+        storage_if_none,
+    };
+    place_from_picker(app, &state, mode, "restore_backup_from_picker").await
 }
 
 /// 從另一台加入：選同步包或備份檔，照清單的種類加入或還原。還沒有文獻庫時放在正式位置，
@@ -151,5 +193,11 @@ pub async fn library_join_from_picker(
     state: State<'_, AppState>,
     storage: Option<Storage>,
 ) -> ApiResult<RestoreResult> {
-    place_from_picker(app, &state, storage, true, "library_join_from_picker").await
+    place_from_picker(
+        app,
+        &state,
+        PickMode::Join(storage),
+        "library_join_from_picker",
+    )
+    .await
 }

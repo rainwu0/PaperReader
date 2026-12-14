@@ -39,24 +39,28 @@ interface BibTarget {
 }
 type TranslationOutcome = Pick<TranslationResult, "outcome" | "name" | "error">;
 
-/** 對每一篇做 `f`，一篇失敗不影響其他篇。交回做成的幾篇，與最後一個錯誤（全部成功是 `null`）。 */
-async function eachPaper(ids: string[], f: (id: string) => Promise<unknown>): Promise<{ done: string[]; error: unknown }> {
+/** 逐篇執行，一般錯誤繼續，開庫身分失效就停止。已嘗試不等於已確認成功。 */
+async function eachPaper(ids: string[], f: (id: string) => Promise<unknown>, isCurrent: () => boolean): Promise<{ done: string[]; attempted: number; error: unknown }> {
   const done: string[] = [];
+  let attempted = 0;
   let error: unknown = null;
   for (const id of ids) {
+    if (!isCurrent()) break;
+    attempted++;
     try {
       await f(id);
       done.push(id);
     } catch (e) {
       error = e;
+      if (e instanceof AppError && e.kind === "StaleLibrary") break;
     }
   }
-  return { done, error };
+  return { done, attempted, error };
 }
 
 /** 復原用：對每一篇做 `f`，做完才丟出錯誤（做得到的照做，提示說「沒有復原」）。 */
-async function revertEach(ids: string[], f: (id: string) => Promise<unknown>): Promise<void> {
-  const r = await eachPaper(ids, f);
+async function revertEach(ids: string[], f: (id: string) => Promise<unknown>, isCurrent: () => boolean): Promise<void> {
+  const r = await eachPaper(ids, f, isCurrent);
   if (r.error !== null) throw r.error;
 }
 
@@ -183,12 +187,20 @@ export function useHomeActions(o: {
     bulk: boolean;
     f: (id: string) => Promise<unknown>;
     failTitle: string;
+    onStale?: (confirmed: number, uncertain: number, skipped: number) => void;
     doneText: (n: number) => string;
     partialText: (ok: number, fail: number) => string;
     revert: (id: string) => Promise<unknown>;
   }) => {
     setBusy(t("common.working"));
-    const r = await eachPaper(p.ids, p.f);
+    const r = await eachPaper(p.ids, p.f, lib.isCurrent);
+    if (r.error instanceof AppError && r.error.kind === "StaleLibrary") {
+      setBusy(null);
+      if (!lib.isCurrent()) return;
+      if (p.onStale) p.onStale(r.done.length, r.attempted - r.done.length, p.ids.length - r.attempted);
+      else fail(p.failTitle, r.error);
+      return;
+    }
     await lib.refresh();
     setBusy(null);
     if (p.bulk) onBulkDone();
@@ -197,7 +209,7 @@ export function useHomeActions(o: {
       return;
     }
     const message = r.done.length === p.ids.length ? p.doneText(r.done.length) : p.partialText(r.done.length, p.ids.length - r.done.length);
-    undo(message, () => revertEach(r.done, p.revert));
+    undo(message, () => revertEach(r.done, p.revert, lib.isCurrent));
   };
 
   /** 移到回收區（一篇或多選的幾篇）。 */
@@ -214,6 +226,8 @@ export function useHomeActions(o: {
 
   /** 標示為已讀：已經是已讀的不動（復原時才不會把它們改掉）。 */
   const markRead = (ids: string[], bulk: boolean) => {
+    // 整批連同之後的復原都屬於同一次開庫，不從最新狀態補取。
+    const openingId = lib.status?.openingId ?? null;
     const target = ids.filter((id) => lib.papers.find((p) => p.id === id)?.progress.status !== "Read");
     if (target.length === 0) {
       if (bulk) onBulkDone();
@@ -223,12 +237,20 @@ export function useHomeActions(o: {
     return runOnPapers({
       ids: target,
       bulk,
-      f: (id) => api.setRead(id, true),
+      f: (id) => api.setRead(openingId, id, true),
       failTitle: t("read.failed.title"),
+      onStale: (confirmed, uncertain, skipped) => {
+        // 失效回覆不能證明先前的寫入都沒發生。只報已確認的數量，不對新庫提供復原。
+        const message =
+          (confirmed ? t("read.stopped.confirmed", { n: confirmed }) : "") +
+          t("read.stopped.uncertain", { n: uncertain }) +
+          (skipped ? t("read.stopped.skipped", { n: skipped }) : "");
+        notify(t("read.stopped.title"), message + errorMessage("StaleLibrary"));
+      },
       doneText: (n) => (bulk ? t("bulk.read.done", { n }) : t("read.marked")),
       partialText: (ok, f) => t("bulk.read.partial", { ok, fail: f }),
       // 取消標示：回到標示之前的未讀或讀到一半（閱讀狀態照紀錄算）
-      revert: (id) => api.setRead(id, false),
+      revert: (id) => api.setRead(openingId, id, false),
     });
   };
 
@@ -253,6 +275,7 @@ export function useHomeActions(o: {
     setBusy(t("common.working"));
     let ok = 0;
     for (const id of ids) {
+      if (!lib.isCurrent()) return;
       try {
         await api.setGroupMember(id, g.id, true);
         ok++;
@@ -285,7 +308,7 @@ export function useHomeActions(o: {
     }
     const g = await api.createGroup(name);
     let memberFailed = false;
-    if (draft.paperId) {
+    if (draft.paperId && lib.isCurrent()) {
       try {
         await api.setGroupMember(draft.paperId, g.id, true);
       } catch {
@@ -315,7 +338,7 @@ export function useHomeActions(o: {
         return;
       }
       undo(t("group.deleted", { name: g.name }), async () => {
-        const again = await createGroupWith(g.name, members);
+        const again = await createGroupWith(g.name, members, lib.isCurrent);
         if (viewing) onView({ kind: "group", id: again.group.id });
         if (again.memberFailed) throw new AppError("Unknown", "group member");
       });

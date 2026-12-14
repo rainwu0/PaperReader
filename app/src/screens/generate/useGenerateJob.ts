@@ -59,7 +59,8 @@ export function useGenerateJob<S extends JobLike>(opts: {
   paperId: string;
   /** 外殼的工作狀態與取消。 */
   status: () => Promise<S | null>;
-  cancel: () => Promise<unknown>;
+  cancel: (job: S | null) => Promise<unknown>;
+  isCurrent?: () => boolean;
   /** 讀到（或重讀）設定之後。 */
   onConfig?: (c: TranslateSettingsView) => void;
   /** 第一次讀到這篇之後。 */
@@ -169,7 +170,7 @@ export function useGenerateJob<S extends JobLike>(opts: {
     const model = !!lm?.supported && lm.downloaded;
     setPhase("analyzing");
     setAnalysis({ n: 0, total: 0, step: "text", model });
-    const stopped = () => stopAnalysis.current;
+    const stopped = () => stopAnalysis.current || opts.isCurrent?.() === false;
     const progress = (step: Analysis["step"]) => (n: number, total: number) =>
       alive.current && setAnalysis({ n, total, step, model });
     // 大檔分段讀取：開檔途中按停止也能停（精讀與首頁的修正）。開 PDF 排進共用的佇列（優先），抽段落的期間
@@ -180,7 +181,9 @@ export function useGenerateJob<S extends JobLike>(opts: {
         paperId,
         source.id,
         async (pdf, src) => {
+          if (opts.isCurrent?.() === false) return null;
           if (recordPages && source.pages !== pdf.numPages) await api.setMaterialPages(paperId, source.id, pdf.numPages);
+          if (opts.isCurrent?.() === false) return null;
           return extractSegments(src, pdf, progress("text"), stopped, model ? { onPage: progress("model") } : undefined);
         },
         stopped,
@@ -201,7 +204,7 @@ export function useGenerateJob<S extends JobLike>(opts: {
 
   const cancel = () => {
     stopAnalysis.current = true;
-    void cb.current.cancel().catch(() => {});
+    void cb.current.cancel(job).catch(() => {});
   };
 
   /** 出錯：表面一句 `message`，原因放詳情；要到設定裡改的另給按鈕（`fixAction`）。 */

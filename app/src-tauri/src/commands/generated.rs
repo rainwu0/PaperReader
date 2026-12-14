@@ -262,12 +262,17 @@ fn header(request: &Request<'_>, name: &str) -> String {
 }
 
 /// 把畫面組好的譯本 PDF 存成這篇的譯本材料（第一次新增，之後原地更新）。
-/// 位元組在請求本文；標頭 `paper-id`、`overlay-id`（由哪一份譯文疊加檔產生）、`pages`（頁數）。
+/// 位元組在請求本文；標頭 `opening-id`（起始開庫身分）、`paper-id`、`overlay-id`（由哪一份譯文疊加檔產生）、`pages`（頁數）。
 #[tauri::command]
 pub async fn translation_pdf_put(
     state: State<'_, AppState>,
     request: Request<'_>,
 ) -> ApiResult<GeneratedPut> {
+    let opening_id = request
+        .headers()
+        .get("opening-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let paper_id = header(&request, "paper-id");
     let overlay_id = header(&request, "overlay-id");
     let pages = header(&request, "pages").parse::<u32>().ok();
@@ -277,7 +282,7 @@ pub async fn translation_pdf_put(
             .map_err(|_| ApiError::new(ErrorKind::InvalidInput, "no body"))?,
     };
     state
-        .lib("translation_pdf_put", move |l| {
+        .lib_for_opening("translation_pdf_put", opening_id, move |l| {
             let (_, token) = l.get_paper(&paper_id)?;
             let r = l.put_generated_translation(
                 &paper_id,

@@ -47,6 +47,7 @@ function failure(kind: ErrorKind): { message: string; detail?: string } {
   switch (kind) {
     case "SharedNotEmpty":
     case "MoveMismatch":
+    case "DigestBusy":
     case "TranslateBusy":
       return { message: errorMessage(kind), detail: errorDetail(kind) };
     case "NoSpace":

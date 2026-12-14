@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   AppError,
+  forOpening,
   kindOf,
   type BibDraft,
   type Group,
@@ -70,6 +71,8 @@ export function PaperInfo(props: {
   /** 全部的群組，以及這篇現在在哪些群組裡（目錄重新讀過就會更新）。 */
   groups: Group[];
   memberOf: string[];
+  isCurrent: () => boolean;
+  openingId: string | null;
   /** 資料有改動：請首頁重新整理目錄。回傳的承諾完成時，上面的 `groups`、`memberOf` 已是新的。 */
   onChanged: () => void | Promise<void>;
   /** 移除成功、回到首頁之後呼叫（首頁顯示帶「復原」的提示）。 */
@@ -81,6 +84,9 @@ export function PaperInfo(props: {
 }) {
   const { paperId, nav } = props;
   const { setGuard, push } = nav;
+  const isCurrent = props.isCurrent;
+  const [openingId] = useState(props.openingId);
+  const [inkScope] = useState(() => forOpening(openingId, isCurrent));
   const [detail, setDetail] = useState<PaperDetail | null>(null);
   const [progress, setProgress] = useState<ReadingProgress | null>(null);
   const form = useBibForm();
@@ -92,6 +98,7 @@ export function PaperInfo(props: {
   const undo = props.undo;
 
   const load = useCallback(async () => {
+    if (!isCurrent()) return;
     try {
       const [d, p] = await Promise.all([api.getPaper(paperId), api.readingProgress(paperId)]);
       setDetail(d);
@@ -101,7 +108,7 @@ export function PaperInfo(props: {
     } catch (e) {
       setError(noticeOf(kindOf(e)));
     }
-  }, [paperId, resetForm]);
+  }, [paperId, resetForm, isCurrent]);
 
   useEffect(() => {
     void load();
@@ -151,6 +158,7 @@ export function PaperInfo(props: {
    * 但不動使用者正在改的欄位，也不動閱讀狀態。
    */
   const refreshDetail = async () => {
+    if (!isCurrent()) return;
     try {
       setDetail(await api.getPaper(paperId));
     } catch {
@@ -210,6 +218,7 @@ export function PaperInfo(props: {
       undo(t("info.saved"), async () => {
         // 版本記號在按「復原」時重新讀（存好之後已經換了）
         const now = await api.getPaper(paperId);
+        if (!isCurrent()) return;
         await api.updateBib(paperId, before, now.token);
         await load();
       });
@@ -225,11 +234,13 @@ export function PaperInfo(props: {
 
   const toggleRead = async (read: boolean) => {
     try {
-      await api.setRead(paperId, read);
+      await api.setRead(openingId, paperId, read);
+      if (!isCurrent()) return;
       setProgress(await api.readingProgress(paperId));
       props.onChanged();
     } catch (e) {
       setError(noticeOf(kindOf(e)));
+      if (!isCurrent() || kindOf(e) === "StaleLibrary") return;
       // 開關要顯示實際的狀態，不是使用者想要的
       setProgress(await api.readingProgress(paperId).catch(() => progress));
     }
@@ -251,7 +262,7 @@ export function PaperInfo(props: {
   };
 
   const createGroup = async (name: string) => {
-    const { memberFailed } = await createGroupWith(name, [paperId]);
+    const { memberFailed } = await createGroupWith(name, [paperId], isCurrent);
     await refreshDetail();
     await props.onChanged();
     await nav.back();
@@ -271,6 +282,7 @@ export function PaperInfo(props: {
         const latest = (await api.listRemovedMaterials())
           .filter((e) => e.paper_id === paperId && e.material.id === m.id)
           .sort((a, b) => (b.removed_at ?? "").localeCompare(a.removed_at ?? ""))[0];
+        if (!isCurrent()) return;
         if (!latest) throw new AppError("NotFound", "removed material");
         await api.restoreMaterial(latest.folder);
         await refreshDetail();
@@ -482,7 +494,7 @@ export function PaperInfo(props: {
           onSubmit={createGroup}
         />
       ) : null}
-      {props.sheet === "exportMenu" ? <ExportSheet key="export" paperId={paperId} onClose={() => void nav.back()} /> : null}
+      {props.sheet === "exportMenu" ? <ExportSheet key="export" ink={inkScope} paperId={paperId} onClose={() => void nav.back()} /> : null}
       </AnimatePresence>
       {addTranslation.overlays}
       <BusyOverlay active={busy} label={t("common.working")} />

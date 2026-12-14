@@ -179,6 +179,8 @@ interface HistoryState {
 
 export function useNav(): Nav {
   const [stack, setStack] = useState<Route[]>([{ name: "home" }]);
+  // 已卸載的文獻庫仍可能收到遲來的通知；不能再動新畫面共用的 history。
+  const active = useRef(true);
   const stackRef = useRef(stack);
   const waiting = useRef<Array<() => void>>([]);
   const guardRef = useRef<(() => boolean) | null>(null);
@@ -187,6 +189,7 @@ export function useNav(): Nav {
   }, [stack]);
 
   useEffect(() => {
+    active.current = true;
     // 頁面重新載入時歷史紀錄可能留有舊的深度，從首頁重新開始
     history.replaceState({ depth: 0 } satisfies HistoryState, "");
     const onPop = (e: PopStateEvent) => {
@@ -210,10 +213,14 @@ export function useNav(): Nav {
       for (const f of done) f();
     };
     window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    return () => {
+      active.current = false;
+      window.removeEventListener("popstate", onPop);
+    };
   }, []);
 
   const push = useCallback((r: Route) => {
+    if (!active.current) return;
     const depth = stackRef.current.length;
     history.pushState({ depth } satisfies HistoryState, "");
     // 馬上更新參照：同一個動作裡連推兩層時，深度才不會算錯
@@ -223,7 +230,7 @@ export function useNav(): Nav {
 
   const go = useCallback((n: number) => {
     return new Promise<void>((resolve) => {
-      if (n <= 0) {
+      if (!active.current || n <= 0) {
         resolve();
         return;
       }

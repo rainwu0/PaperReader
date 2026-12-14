@@ -2,7 +2,7 @@
 // 再交給核心存成這篇的譯本材料。組裝在畫面這一側（PDF.js、pdf-lib 都在這裡），資料規則在核心。
 
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
-import { api } from "../api";
+import { api, type PdfBuildScope } from "../api";
 // 讀整份原文；PDF.js 的背景工作者也在這裡設定（閱讀畫面與分析版面共用）
 import { openBytes, readWhole } from "../pdf/pdfSource";
 import { buildTranslatedPdf, coverRects, graphicsFromOps, type PageGraphics } from "./buildPdf";
@@ -40,12 +40,15 @@ export interface GenerateOutcome {
 
 /** 用 `overlayId` 這份譯文疊加檔產生（或更新）譯本 PDF；被取消時交回 `null`。 */
 export async function generateTranslationPdf(
+  scope: PdfBuildScope,
   paperId: string,
   overlayId: string,
   hooks: GenerateHooks = {},
 ): Promise<GenerateOutcome | null> {
+  scope.assertCurrent();
   hooks.onStage?.("reading");
   const overlay = await api.readOverlay(paperId, overlayId);
+  if (hooks.cancelled?.()) return null;
   const done = overlay.segments.filter((s) => s.status === "done" && s.target);
   const [source, font] = await Promise.all([readWhole(paperId, overlay.source_material), api.systemCjkFont()]);
   if (hooks.cancelled?.()) return null;
@@ -71,6 +74,7 @@ export async function generateTranslationPdf(
   } catch {
     // 保留原檔
   }
+  if (hooks.cancelled?.()) return null;
   const built = await buildTranslatedPdf({
     sourceBytes: base,
     segments,
@@ -80,9 +84,9 @@ export async function generateTranslationPdf(
     ...(hooks.onPage ? { onPage: hooks.onPage } : {}),
     ...(hooks.cancelled ? { cancelled: hooks.cancelled } : {}),
   });
-  if (!built) return null;
+  if (!built || hooks.cancelled?.()) return null;
   hooks.onStage?.("saving");
-  const put = await api.putGeneratedTranslation(paperId, overlayId, built.bytes, built.pages);
+  const put = await scope.putGeneratedTranslation(paperId, overlayId, built.bytes, built.pages);
   return {
     materialId: put.materialId,
     outcome: put.outcome,

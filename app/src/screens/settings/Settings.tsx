@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { LibraryStatus, OpenTo, PaperSummary, Theme } from "../../api";
+import type { Library } from "../../library";
 import { perPaper } from "../../perPaperApp";
 import type { Nav, SheetKind } from "../../nav";
 import type { PrefsState } from "../../prefs";
@@ -49,7 +50,8 @@ export function Settings(props: {
   onTheme: (t: Theme) => void;
   prefs: PrefsState;
   /** 從備份檔還原、搬到共用空間之後，文獻庫已經換了：重新讀目錄。 */
-  refresh: () => Promise<void>;
+  refresh: Library["refresh"];
+  restored: Library["restored"];
   /** 目前疊在設定畫面上的面板（匯出與還原備份用）。 */
   sheet: SheetKind | null;
   /** 文獻庫是空的（沒有文獻、回收區與群組也空）：從備份檔還原會放在原位。 */
@@ -58,7 +60,7 @@ export function Settings(props: {
   notify: (title: string, message: string, more?: NoticeMore) => void;
 }) {
   const { nav, status, prefs } = props;
-  const backup = useBackup(nav, props.sheet, props.refresh, props.libraryEmpty, props.notify);
+  const backup = useBackup(nav, props.sheet, props.refresh, status, props.libraryEmpty, props.notify, props.restored);
   const move = useMove(nav, props.sheet, props.refresh, props.notify);
   const [keepToolbox, setKeepToolbox] = useToolboxKeepOpen();
   // 整理文獻庫（逐篇處理）：已處理幾篇

@@ -3,88 +3,111 @@
 //   - `expectTranslation`：翻譯開始時呼叫，之後翻完（全部成功）就自動產生；取消、中途停下就不產生；
 //   - 狀態用 `subscribeBuild`／`getBuild` 讀（畫面用 `useSyncExternalStore`）。
 
-import { api, AppError, type ErrorKind } from "../api";
+import { AppError, type ErrorKind, type PdfBuildScope, type TranslationScope } from "../api";
 import { generateTranslationPdf, type GenerateOutcome, type GenerateStage } from "./generate";
 
 export type BuildState =
   | { phase: "idle" }
-  | { phase: "working"; paperId: string; overlayId: string; stage: GenerateStage; n: number; total: number }
+  | { phase: "working"; paperId: string; overlayId: string; stage: GenerateStage; n: number; total: number; cancel: () => void }
   | { phase: "done"; paperId: string; overlayId: string; out: GenerateOutcome }
   | { phase: "failed"; paperId: string; overlayId: string; kind: ErrorKind };
 
-let state: BuildState = { phase: "idle" };
+const idle: BuildState = { phase: "idle" };
+let state: BuildState = idle;
+// 同一篇、同一疊加檔在還原前後可能同名。只接受目前這次工作的進度與回執。
+let owner: { scope: PdfBuildScope; stopped: boolean } | null = null;
 const listeners = new Set<() => void>();
-let stopRequested = false;
 
 /** 材料清單變了（產生好、更新了譯本 PDF）：首頁與閱讀畫面聽這個事件重新讀。 */
 export const MATERIALS_CHANGED = "pr-materials-changed";
 
 function set(next: BuildState) {
+  if (next.phase === "idle") owner = null;
   state = next;
   for (const l of listeners) l();
 }
 
-export const getBuild = (): BuildState => state;
+export const getBuild = (): BuildState => owner?.scope.isCurrent() ? state : idle;
 
 export function subscribeBuild(cb: () => void): () => void {
   listeners.add(cb);
   return () => listeners.delete(cb);
 }
 
-export function cancelBuild() {
-  stopRequested = true;
-}
-
-export async function startBuild(paperId: string, overlayId: string): Promise<void> {
-  if (state.phase === "working") return;
-  stopRequested = false;
-  set({ phase: "working", paperId, overlayId, stage: "reading", n: 0, total: 0 });
+export async function startBuild(scope: PdfBuildScope, paperId: string, overlayId: string): Promise<void> {
+  if (!scope.isCurrent() || getBuild().phase === "working") return;
+  const mine = { scope, stopped: false };
+  owner = mine;
+  const current = () => owner === mine && scope.isCurrent();
+  const cancel = () => {
+    if (current()) mine.stopped = true;
+  };
+  set({ phase: "working", paperId, overlayId, stage: "reading", n: 0, total: 0, cancel });
   try {
-    const out = await generateTranslationPdf(paperId, overlayId, {
+    const out = await generateTranslationPdf(scope, paperId, overlayId, {
       onStage: (stage) => {
-        if (state.phase === "working") set({ ...state, stage });
+        if (current() && state.phase === "working") set({ ...state, stage });
       },
       onPage: (n, total) => {
-        if (state.phase === "working") set({ ...state, n, total });
+        if (current() && state.phase === "working") set({ ...state, n, total });
       },
-      cancelled: () => stopRequested,
+      cancelled: () => mine.stopped || !current(),
     });
+    if (!current()) return;
     if (out === null) {
-      set({ phase: "idle" });
+      set(idle);
       return;
     }
     window.dispatchEvent(new CustomEvent(MATERIALS_CHANGED, { detail: { paperId } }));
-    set({ phase: "done", paperId, overlayId, out });
+    if (current()) set({ phase: "done", paperId, overlayId, out });
   } catch (e) {
-    set({ phase: "failed", paperId, overlayId, kind: e instanceof AppError ? e.kind : "Unknown" });
+    if (current()) set({ phase: "failed", paperId, overlayId, kind: e instanceof AppError ? e.kind : "Unknown" });
+  } finally {
+    if (owner === mine && !scope.isCurrent()) set(idle);
   }
 }
 
 // ---------- 翻完自動產生 ----------
 
-let expecting = false;
-let timer = 0;
+// 每次只允許自己的回覆收尾；舊查詢不可關掉下一次期待。
+let expecting: { timer: number; scope: TranslationScope } | null = null;
 
-async function tick() {
-  let s;
-  try {
-    s = await api.translateStatus();
-  } catch {
-    return;
-  }
-  if (!s || s.state === "running") return;
-  expecting = false;
-  window.clearInterval(timer);
-  timer = 0;
-  if (s.state === "finished" && s.failed === 0 && s.total > 0 && s.done >= s.total) {
-    void startBuild(s.paperId, s.materialId);
-  }
+export function expectTranslation(scope: TranslationScope, paperId: string, materialId: string) {
+  if (!scope.isCurrent()) return;
+  if (expecting) window.clearTimeout(expecting.timer);
+  const mine = { timer: 0, scope };
+  expecting = mine;
+  let gaps = 0;
+  const close = () => {
+    if (expecting === mine) {
+      window.clearTimeout(mine.timer);
+      expecting = null;
+    }
+  };
+  const current = () => expecting === mine && scope.isCurrent();
+  const schedule = () => {
+    mine.timer = window.setTimeout(() => void tick(), 1500);
+  };
+  const tick = async () => {
+    if (!current()) return close();
+    let s;
+    try {
+      s = await scope.translateStatus();
+    } catch {
+      s = null;
+    }
+    if (!current()) return close();
+    // 短暫查不到時留給登記接手；連續查不到則結束，不永久阻塞其他工作。
+    if (!s) return ++gaps < 3 ? schedule() : close();
+    if (s.paperId !== paperId || s.materialId !== materialId) return close();
+    gaps = 0;
+    if (s.state === "running") return schedule();
+    close();
+    if (s.state === "finished" && s.failed === 0 && s.total > 0 && s.done >= s.total && scope.isCurrent()) {
+      void startBuild(scope, paperId, materialId);
+    }
+  };
+  schedule();
 }
 
-/** 一份翻譯開始了：之後翻完就自動產生譯本 PDF。 */
-export function expectTranslation() {
-  expecting = true;
-  if (timer === 0) timer = window.setInterval(() => void tick(), 1500);
-}
-
-export const isExpecting = () => expecting;
+export const isExpecting = () => expecting?.scope.isCurrent() ?? false;

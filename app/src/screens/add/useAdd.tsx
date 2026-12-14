@@ -83,10 +83,11 @@ export function usePermissionGate<K>() {
  * 把剛加入的幾篇移到回收區（加入之後反悔）。一篇失敗不影響其他篇；全部沒移成就丟出最後一個錯誤。
  * 交回移成的幾篇（復原時只還原這幾篇）。
  */
-export async function removeAdded(ids: string[]): Promise<string[]> {
+export async function removeAdded(ids: string[], isCurrent: () => boolean): Promise<string[]> {
   const done: string[] = [];
   let error: unknown = null;
   for (const id of ids) {
+    if (!isCurrent()) break;
     try {
       await api.removePaper(id);
       done.push(id);
@@ -99,9 +100,10 @@ export async function removeAdded(ids: string[]): Promise<string[]> {
 }
 
 /** 復原「移除這次加入的」：一篇一篇還原，做完才丟出錯誤。 */
-export async function restoreAll(ids: string[]): Promise<void> {
+export async function restoreAll(ids: string[], isCurrent: () => boolean): Promise<void> {
   let error: unknown = null;
   for (const id of ids) {
+    if (!isCurrent()) break;
     try {
       await api.restorePaper(id);
     } catch (e) {
@@ -160,7 +162,8 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
         if (r.cancelled || r.items.length === 0) return;
         // 加入成功的，補上 PDF 自帶的篇名與作者（做不成就維持檔名，不影響加入）
         for (const item of r.items) {
-          if (item.outcome === "added" && item.paperId) await fillFromPdfInfo(item.paperId, item.name);
+          if (!lib.isCurrent()) return;
+          if (item.outcome === "added" && item.paperId) await fillFromPdfInfo(item.paperId, item.name, lib.isCurrent);
         }
         await lib.refresh();
         const only = r.items.length === 1 ? r.items[0] : undefined;
@@ -200,9 +203,9 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
     await nav.back();
     setBusy(t("common.working"));
     try {
-      const done = await removeAdded(ids);
+      const done = await removeAdded(ids, lib.isCurrent);
       await lib.refresh();
-      onUndo(t("bulk.removed", { n: done.length }), () => restoreAll(done));
+      onUndo(t("bulk.removed", { n: done.length }), () => restoreAll(done, lib.isCurrent));
     } catch (e) {
       await lib.refresh();
       showError(e, t("paper.remove.failed.title"));
@@ -243,6 +246,7 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
         return;
       }
       setBusy(null);
+      if (!lib.isCurrent()) return;
       if (privateNow) nav.push({ name: "sheet", kind: "privateNotice" });
       else await runAdd();
     },
@@ -284,6 +288,7 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
 
   // 還沒有文獻庫時，分享進來的檔只主動說明一次；使用者關掉說明，分享留著，下次啟動再問
   const askedForShared = useRef(false);
+  const isCurrent = lib.isCurrent;
   const takeShared = useCallback(() => {
     if (sharing.current || busy !== null) return;
     sharing.current = true;
@@ -291,7 +296,7 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
       .sharedPending()
       .then((n) => {
         sharing.current = false;
-        if (n === 0) return;
+        if (n === 0 || !isCurrent()) return;
         const ready = lib.status?.state === "ready";
         if (!ready && askedForShared.current) return;
         if (!ready) askedForShared.current = true;
@@ -301,7 +306,7 @@ export function useAdd(lib: Library, nav: Nav, onMessage: (m: string) => void, o
       .catch(() => {
         sharing.current = false;
       });
-  }, [busy, lib.status, begin]);
+  }, [busy, lib.status, isCurrent, begin]);
 
   const createHere = useCallback(() => {
     const storage = lib.status?.storage ?? null;

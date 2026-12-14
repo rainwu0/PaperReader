@@ -3,7 +3,7 @@ import { api, kindOf, AppError } from "./api";
 import { ALL_VIEW, type View } from "./catalog";
 import { useBackgroundCheck } from "./checks";
 import { useForeground, useTheme } from "./hooks";
-import { useLibrary } from "./library";
+import { useLibrary, type Library } from "./library";
 import { NavContext, useNav, type Route, type SheetKind } from "./nav";
 import { usePrefs } from "./prefs";
 import { BIB_FILLED, perPaper, pokePerPaper, startPerPaper } from "./perPaperApp";
@@ -31,7 +31,7 @@ import { useImport } from "./screens/add/useImport";
 import { ImportPreviewScreen } from "./screens/add/ImportPreview";
 import { Trash } from "./screens/settings/Trash";
 import { errorDetail, errorMessage, t } from "./strings";
-import { Toast, type ShowUndo, type ToastData } from "./ui/components";
+import { ErrorNotice, Spinner, Toast, type ShowUndo, type ToastData } from "./ui/components";
 import { AnimatePresence, m, MotionRoot, useExitingStyle, useMotion } from "./ui/motion";
 import { Help } from "./screens/settings/Help";
 import { Update } from "./screens/update/Update";
@@ -52,8 +52,47 @@ function applyInsets() {
 }
 
 export function App() {
-  const nav = useNav();
   const lib = useLibrary();
+  // 這些是應用層的工作，不隨文獻庫換代。
+  useEffect(() => startBergamotBridge(), []);
+  useEffect(() => {
+    applyInsets();
+    window.addEventListener("resize", applyInsets);
+    return () => window.removeEventListener("resize", applyInsets);
+  }, []);
+
+  // 不用疊在舊畫面上的面板或退出動畫：連返回堆疊、搜尋命中與復原操作都要卸除。
+  const switching = lib.restored !== null && lib.status === null;
+  useEffect(() => {
+    if (!switching) return;
+    // 逐篇排程是應用層的單例，不隨畫面卸載。新庫接手之前先停下舊工作。
+    perPaper.reset();
+    return perPaper.hold();
+  }, [switching]);
+
+  if (switching) {
+    return (
+      <MotionRoot>
+        <div className="screen restore-gate">
+          <div className="center-fill">
+            {lib.error ? (
+              <ErrorNotice message={t("backup.restore.readFailed")} onAction={() => void lib.refresh()} />
+            ) : (
+              <>
+                <Spinner dark />
+                <span role="status">{t("backup.restore.reading")}</span>
+              </>
+            )}
+          </div>
+        </div>
+      </MotionRoot>
+    );
+  }
+  return <LibrarySession lib={lib} />;
+}
+
+function LibrarySession({ lib }: { lib: Library }) {
+  const nav = useNav();
   const [toast, setToast] = useState<ToastData | null>(null);
   const notifyRef = useRef<(title: string, message: string, more?: NoticeMore) => void>(() => {});
   const [theme, setTheme] = useTheme((e: AppError) => {
@@ -78,7 +117,7 @@ export function App() {
           revert()
             .then(() => lib.refresh())
             .catch((e: unknown) => {
-              void lib.refresh();
+              if (kindOf(e) !== "StaleLibrary") void lib.refresh();
               notifyRef.current(t("undo.failed.title"), errorMessage(kindOf(e)), { detail: errorDetail(kindOf(e)) });
             });
         },
@@ -99,12 +138,19 @@ export function App() {
   // 打開應用時先到哪裡：設定選「上次讀的那一篇」就直接開那一篇（只在啟動時做一次）
   const startupDone = useRef(false);
   useEffect(() => {
-    if (startupDone.current || !prefs.loaded || !libReady) return;
+    if (startupDone.current || !libReady) return;
+    if (lib.restored) {
+      startupDone.current = true;
+      nav.push({ name: "settings" });
+      nav.push({ name: "sheet", kind: "backupResult" });
+      return;
+    }
+    if (!prefs.loaded) return;
     startupDone.current = true;
     if (prefs.prefs.open_to === "last" && lib.continueId) {
       nav.push({ name: "reader", paperId: lib.continueId });
     }
-  }, [prefs.loaded, prefs.prefs.open_to, libReady, lib.continueId, nav]);
+  }, [prefs.loaded, prefs.prefs.open_to, libReady, lib.continueId, lib.restored, nav]);
 
   // 開啟文獻庫時把上一次沒做完的合併做完了：說一次，說了才告訴核心清掉（問狀況的那一次被丟掉也不會漏說）
   const resumedSync = lib.status?.resumedSync === true;
@@ -113,9 +159,6 @@ export function App() {
     setToast({ message: t("sync.resumed") });
     void api.syncResumedSeen().catch(() => {});
   }, [resumedSync]);
-
-  // 離線翻譯（Firefox 翻譯）在畫面一側跑：一直等外殼交來的工作
-  useEffect(() => startBergamotBridge(), []);
 
   // 產生好譯本 PDF（材料清單變了）：目錄重新讀
   const refreshLib = lib.refresh;
@@ -157,8 +200,8 @@ export function App() {
   }, [refreshLib]);
 
   useEffect(() => {
+    if (lib.restored) return;
     void lib.refresh();
-    applyInsets();
     // 設定檔壞了、已用預設值復原：告知一次
     api
       .startupNotice()
@@ -173,8 +216,6 @@ export function App() {
       .catch(() => {});
     // 檢查更新：同意過、自動檢查開著，外殼才在超過一天時連網；查不到不打擾
     void updates.startup();
-    window.addEventListener("resize", applyInsets);
-    return () => window.removeEventListener("resize", applyInsets);
     // 只在啟動時做一次
     // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -188,8 +229,8 @@ export function App() {
       .catch(() => {});
   };
   useEffect(() => {
-    if (libReady) takeLink();
-  }, [libReady]);
+    if (libReady && !lib.restored) takeLink();
+  }, [libReady, lib.restored]);
   useEffect(() => {
     if (!pendingLink || !libReady) return;
     setPendingLink(null);
@@ -223,7 +264,7 @@ export function App() {
   // 別的應用分享進來的 PDF：知道文獻庫的狀態後領取一次（冷啟動），之後每次回到前景再問
   const statusKnown = lib.status !== null;
   useEffect(() => {
-    if (statusKnown) add.takeShared();
+    if (statusKnown && !lib.restored) add.takeShared();
     // 只在第一次知道狀態時做
     // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [statusKnown]);
@@ -232,7 +273,9 @@ export function App() {
     if (add.resumeAfterPermission() || join.resumeAfterPermission()) return;
     takeLink();
     add.takeShared();
-    void lib.foreground().then(() => checks.run());
+    void lib.foreground().then(() => {
+      if (lib.isCurrent()) void checks.run();
+    });
   });
 
   // 進到新的一層（開閱讀、開設定…）就收掉提示，不讓它跟進去蓋住內容；退回上一層時留著
@@ -274,6 +317,8 @@ export function App() {
       case "reader":
         return (
           <Reader
+            isCurrent={lib.isCurrent}
+            openingId={lib.status?.openingId ?? null}
             paperId={r.paperId}
             target={{
               page: r.page,
@@ -305,6 +350,8 @@ export function App() {
       case "info":
         return (
           <PaperInfo
+            isCurrent={lib.isCurrent}
+            openingId={lib.status?.openingId ?? null}
             paperId={r.paperId}
             nav={nav}
             needsNewerApp={lib.papers.find((p) => p.id === r.paperId)?.needs_newer_app ?? false}
@@ -328,6 +375,7 @@ export function App() {
             onTheme={setTheme}
             prefs={prefs}
             refresh={lib.refresh}
+            restored={lib.restored}
             sheet={ownerSheet}
             libraryEmpty={lib.papers.length === 0 && lib.trashCount === 0 && lib.groups.length === 0}
             notify={add.notify}
@@ -360,6 +408,8 @@ export function App() {
       case "generate":
         return (
           <Generate
+            openingId={lib.status?.openingId ?? null}
+            isCurrent={lib.isCurrent}
             nav={nav}
             paperId={r.paperId}
             kind={r.kind}

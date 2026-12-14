@@ -19,11 +19,22 @@ const MAX_RANGE: u64 = 4 * 1024 * 1024;
 #[tauri::command]
 pub async fn record_open(
     state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+    material_id: String,
+) -> ApiResult<()> {
+    record_open_at(&state, opening_id, paper_id, material_id).await
+}
+
+// 命令和真庫回歸共用同一個入口，測試不需要建構 WebView 或偽造 Tauri State。
+pub(crate) async fn record_open_at(
+    state: &AppState,
+    opening_id: Option<String>,
     paper_id: String,
     material_id: String,
 ) -> ApiResult<()> {
     state
-        .lib("record_open", move |l| {
+        .lib_for_opening("record_open", opening_id, move |l| {
             l.record_open(&paper_id, &material_id).map(|_| ())
         })
         .await
@@ -32,8 +43,10 @@ pub async fn record_open(
 /// 記下閱讀位置（`left`：放大讀一欄時畫面左緣在那一頁寬度的幾分之幾）。
 /// 與上一筆相同時核心不寫，交回 `false`。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_position(
     state: State<'_, AppState>,
+    opening_id: Option<String>,
     paper_id: String,
     material_id: String,
     page: i64,
@@ -42,7 +55,7 @@ pub async fn record_position(
     left: Option<f64>,
 ) -> ApiResult<bool> {
     state
-        .lib("record_position", move |l| {
+        .lib_for_opening("record_position", opening_id, move |l| {
             l.record_position_with_left(&paper_id, &material_id, page, offset, zoom, left)
                 .map(|e| e.is_some())
         })
@@ -50,9 +63,16 @@ pub async fn record_position(
 }
 
 #[tauri::command]
-pub async fn set_read(state: State<'_, AppState>, paper_id: String, read: bool) -> ApiResult<()> {
+pub async fn set_read(
+    state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+    read: bool,
+) -> ApiResult<()> {
     state
-        .lib("set_read", move |l| l.set_read(&paper_id, read).map(|_| ()))
+        .lib_for_opening("set_read", opening_id, move |l| {
+            l.set_read(&paper_id, read).map(|_| ())
+        })
         .await
 }
 
@@ -74,6 +94,11 @@ pub struct HistoryEntry {
     pub t: String,
     /// 那一次打開之後最後記下的頁碼；沒記下就是 `null`。
     pub page: Option<u32>,
+}
+
+#[cfg(test)]
+pub(crate) fn history_for_test(events: &[Event], paper: &str) -> Vec<HistoryEntry> {
+    build_history(events, &HashSet::from([paper.to_string()]))
 }
 
 /// 最多交回這麼多列（最近的）。

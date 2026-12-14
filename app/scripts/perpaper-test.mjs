@@ -566,3 +566,62 @@ test("PDF 佇列：一次一件，優先的排在背景的前面", async () => {
   await assert.rejects(enqueuePdf("urgent", async () => Promise.reject(new Error("x"))));
   assert.equal(await enqueuePdf("background", async () => 7), 7);
 });
+
+// 舊工作的 await 完成可能晚於還原。只計切換之後「新發」的操作，不要求撤銷已送出的命令。
+for (const point of ["busyReason", "loadRecord", "listPapers", "metadata", "setPages", "close"]) {
+  for (const reject of [false, true]) {
+    test("切庫後不續辦舊工作：" + point + (reject ? " 拒絕" : " 完成"), async () => {
+      const papers = [paper("B", { pages: null })];
+      const { s, deps, calls, record } = setup(papers, { tasks: [pagesTask(() => {})] });
+      const blocked = Promise.withResolvers();
+      const sent = Promise.withResolvers();
+      let after = false;
+      const late = [];
+      const wait = async () => {
+        sent.resolve();
+        await blocked.promise;
+      };
+      for (const key of ["busyReason", "loadRecord", "listPapers", "setPages", "saveRecord"]) {
+        const fn = deps[key];
+        deps[key] = async (...args) => {
+          if (after) late.push(key);
+          const val = await fn(...args);
+          if (point === key && !after) await wait();
+          return val;
+        };
+      }
+      const open = deps.withSource;
+      let closed = 0;
+      deps.withSource = async (p, work) => {
+        if (after) late.push("open");
+        try {
+          return await open(p, async (src) => {
+            if (point === "metadata") await wait();
+            return work(src);
+          });
+        } finally {
+          closed++;
+          if (point === "close") await wait();
+        }
+      };
+      const old = s.step().catch(() => "rejected");
+      await sent.promise;
+      s.reset();
+      const release = s.hold();
+      after = true;
+      const reads = calls.read.length;
+      if (reject) blocked.reject(new Error("stale X"));
+      else blocked.resolve();
+      await old;
+      assert.deepEqual(late, []);
+      assert.equal(calls.read.length, reads);
+      assert.equal(closed, calls.opened.length);
+      assert.equal(await s.step(), "busy");
+      release();
+      papers[0] = paper("B", { sha: "b".repeat(64), pages: null });
+      deps.withSource = open;
+      assert.equal(await s.step(), "worked");
+      assert.equal(record().papers.B["text.pages"].sha256, "b".repeat(64));
+    });
+  }
+}

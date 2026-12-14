@@ -3,8 +3,8 @@
 // 主要服務停擺時先問要不要改用依序的下一個。工作在外殼的背景進行，離開畫面也會做完並存進文獻庫。
 // 和產生譯本共用的流程在 `useGenerateJob.ts`、`ServicePanel.tsx`、`JobProgress.tsx`。
 
-import { type ReactNode, useState } from "react";
-import { api, AppError, type DigestStatus, type TranslateServiceView } from "../../api";
+import { type ReactNode, useRef, useState } from "react";
+import { api, AppError, type DigestScope, type DigestStatus, type TranslateServiceView } from "../../api";
 import { lastDigest } from "../../api/types";
 import { shortDate } from "../../format";
 import type { Nav } from "../../nav";
@@ -18,25 +18,114 @@ import { PresetPicker, ServicePanel } from "./ServicePanel";
 import { defaultService, isInsecureRemote, menuServices, missingSetting } from "./translateConfig";
 import { useGenerateJob } from "./useGenerateJob";
 
+// 重開面板可能先看見同一個號。只共用原生唯一 runId 的去重紀錄，不從別的面板選取取消對象。
+interface Cancellation {
+  state: "sending" | "verify" | "retry" | "closed";
+}
+interface Submission {
+  runId: string | null;
+  queued: boolean;
+}
+const cancellations = new Map<string, Cancellation>();
+let awaitingId = 0;
+
+function observe(s: DigestStatus | null) {
+  // 有回號未到時，保留曾經按過或已結束的號。排空後只需保留單槽本號。
+  if (!awaitingId) {
+    for (const id of cancellations.keys()) {
+      if (id !== s?.runId) cancellations.delete(id);
+    }
+  }
+  if (s && s.state !== "running") cancellations.set(s.runId, { state: "closed" });
+}
+
 export function DigestGenerate(props: {
+  digest: DigestScope;
   nav: Nav;
   paperId: string;
   /** 「要產生什麼」的切換（譯本／重點筆記），放在面板最上面。 */
   kindSwitch: ReactNode;
 }) {
-  const { nav, paperId } = props;
+  const { nav, paperId, digest } = props;
   const engines = useEngines();
+  const request = useRef<Submission | null>(null);
+  const stopBeforeSubmit = useRef(false);
+
+  const cancel = (r: Submission, manual: boolean) => {
+    if (!digest.isCurrent()) return;
+    if (!r.runId) {
+      r.queued = true;
+      return;
+    }
+    const previous = cancellations.get(r.runId);
+    if (previous && !(manual && previous.state === "retry")) return;
+    const attempt: Cancellation = { state: "sending" };
+    cancellations.set(r.runId, attempt);
+    // 取消回 Ok 不等於已取消（可能已在存檔）；失敗也不自動重送。以後續輪詢為準。
+    const verify = () => {
+      attempt.state = "verify";
+    };
+    void digest.digestCancel(r.runId).then(verify, verify);
+  };
+
+  const submit = async (send: () => Promise<string>) => {
+    if (!g.alive.current || !digest.isCurrent()) return;
+    const r: Submission = { runId: null, queued: false };
+    request.current = r;
+    awaitingId++;
+    try {
+      r.runId = await send();
+      if (!digest.isCurrent()) return;
+      if (!r.runId) throw new AppError("Unknown", "missing digest runId");
+      // 送出、登記和回號順序可以不同。只補這一筆的明確意圖，由原生在槽鎖內核對開庫代和號碼。
+      if (r.queued) cancel(r, false);
+      if (request.current === r) return r.runId;
+    } catch (e) {
+      if (request.current !== r || !digest.isCurrent()) return;
+      request.current = null;
+      throw e;
+    } finally {
+      awaitingId--;
+    }
+  };
+
   const g = useGenerateJob<DigestStatus>({
     nav,
     paperId,
-    status: api.digestStatus,
-    cancel: api.digestCancel,
+    isCurrent: digest.isCurrent,
+    status: async () => {
+      const r = request.current;
+      const attempt = r?.runId ? cancellations.get(r.runId) : undefined;
+      const verify = attempt?.state === "verify" ? attempt : null;
+      const s = await digest.digestStatus();
+      // 已退場的面板不能用遲到的空槽回覆清掉另一個面板正在等的取消。
+      if (!g.alive.current || r !== request.current) return null;
+      if (r && s?.runId !== r.runId) {
+        request.current = null;
+        return null;
+      }
+      observe(s);
+      if (s?.state === "running") {
+        // 只有剛進面板時，才可接手已在跑的這一份。
+        if (!r && s.paperId === paperId) request.current = { runId: s.runId, queued: false };
+        // 取消回覆後才發起的查詢，且同號仍在跑，才接受下一次手動取消。
+        if (verify) verify.state = "retry";
+      }
+      return s;
+    },
+    cancel: async () => {
+      if (request.current) cancel(request.current, true);
+      else stopBeforeSubmit.current = true;
+    },
     // 做完重新讀這篇（材料多了一份）；首頁與底下這篇的閱讀畫面也跟著重讀（「看重點筆記」回到它時已經是新的那份）
     onSettled: async (s) => {
+      if (!digest.isCurrent()) return;
+      if (!s) g.setPhase("panel");
       if (s?.state !== "finished") return;
       window.dispatchEvent(new CustomEvent(MATERIALS_CHANGED, { detail: { paperId } }));
+      if (!digest.isCurrent()) return;
       const d = await api.getPaper(paperId).catch(() => null);
-      if (d && g.alive.current) g.setDetail(d);
+      if (d && g.alive.current && digest.isCurrent()) g.setDetail(d);
     },
   });
   const { cfg, job, error } = g;
@@ -81,25 +170,39 @@ export function DigestGenerate(props: {
       g.setError(null);
       g.setDeclined(false);
       try {
-        const busyNow = await api.digestStatus();
-        if (busyNow && busyNow.state === "running") throw new AppError("TranslateBusy", "busy");
+        const busyNow = await digest.digestStatus();
+        if (!g.alive.current || !digest.isCurrent()) return;
+        observe(busyNow);
+        if (busyNow && busyNow.state === "running") throw new AppError("DigestBusy", "busy");
         // 選的預設組與服務記進設定：外殼照預設組產生，下次打開面板兩者都沿用
+        digest.assertCurrent();
         await api.patchTranslateSettings({
           lastDigestService: svc.id,
           ...(promptPick && cfg && promptPick !== cfg.digestPrompt ? { digestPrompt: promptPick } : {}),
         });
+        if (!g.alive.current || !digest.isCurrent()) return;
+        request.current = null;
+        stopBeforeSubmit.current = false;
         const read = await g.analyze("digest.noText", true);
         if (!read) return;
-        await api.digestRun(
-          paperId,
-          read.source.id,
-          read.segments.map((s) => ({ page: s.page, source: s.source })),
-          findAbstract(read.segments),
-          svc.id,
-          existing && !keepOld ? existing.id : null,
+        // 已讀完文字、還在關 PDF 時按下的取消，也必須在送工作之前生效。
+        if (stopBeforeSubmit.current) {
+          g.setPhase("panel");
+          return;
+        }
+        const runId = await submit(() =>
+          digest.digestRun(
+            paperId,
+            read.source.id,
+            read.segments.map((s) => ({ page: s.page, source: s.source })),
+            findAbstract(read.segments),
+            svc.id,
+            existing && !keepOld ? existing.id : null,
+          ),
         );
-        if (!g.alive.current) return;
+        if (!runId || !g.alive.current || !digest.isCurrent()) return;
         g.setJob({
+          runId,
           paperId,
           service: svc.id,
           state: "running",
@@ -117,7 +220,7 @@ export function DigestGenerate(props: {
         setConsent(false);
         g.setPhase("progress");
       } catch (e) {
-        if (!g.alive.current) return;
+        if (!g.alive.current || !digest.isCurrent()) return;
         g.setPhase("panel");
         g.fail("digest.start.failed", e);
       }
@@ -128,13 +231,14 @@ export function DigestGenerate(props: {
     g.once(async () => {
       g.setError(null);
       try {
-        await api.digestContinue(service);
-        if (!g.alive.current) return;
+        if (!job) return;
+        const runId = await submit(() => digest.digestContinue(service, job.runId));
+        if (!runId || !g.alive.current || !digest.isCurrent()) return;
         g.setDeclined(false);
         setConsent(false);
-        g.setJob((j) => (j ? { ...j, service, state: "running", reason: null, fallback: null } : j));
+        g.setJob((j) => (j ? { ...j, runId, service, state: "running", reason: null, fallback: null } : j));
       } catch (e) {
-        if (g.alive.current) g.fail("digest.start.failed", e);
+        if (g.alive.current && digest.isCurrent()) g.fail("digest.start.failed", e);
       }
     });
 

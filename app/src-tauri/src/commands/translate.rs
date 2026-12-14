@@ -518,22 +518,34 @@ pub(crate) fn inherited_terms(old: &[OverlayTerm]) -> Vec<OverlayTerm> {
         .collect()
 }
 
+/// 使用已驗代的同一次文獻庫讀取，不在摘要準備期間重取目前的庫。
+pub(crate) fn overlay_entries(
+    l: &mut paperreader_core::local::LocalLibrary,
+    paper: &paperreader_core::format::PaperFile,
+    pid: &str,
+    lang: &str,
+) -> Vec<OverlayTerm> {
+    for m in
+        paper.materials.iter().rev().filter(|m| {
+            m.role == paperreader_core::format::ROLE_TRANSLATION && m.form == OVERLAY_FORM
+        })
+    {
+        if let Ok((d, _)) = l.read_overlay(pid, &m.id)
+            && d.target_lang.eq_ignore_ascii_case(&lang)
+        {
+            return d.terms;
+        }
+    }
+    Vec::new()
+}
+
 /// 這篇最新那份同語言譯本記的術語（全部）；沒有是空的。讀不到不擋事情，只是沒有術語。
 async fn latest_overlay_entries(state: &AppState, paper_id: &str, lang: &str) -> Vec<OverlayTerm> {
     let (pid, lang) = (paper_id.to_string(), lang.to_string());
     state
         .lib("overlay_terms_latest", move |l| {
             let (paper, _) = l.get_paper(&pid)?;
-            for m in paper.materials.iter().rev().filter(|m| {
-                m.role == paperreader_core::format::ROLE_TRANSLATION && m.form == OVERLAY_FORM
-            }) {
-                if let Ok((d, _)) = l.read_overlay(&pid, &m.id)
-                    && d.target_lang.eq_ignore_ascii_case(&lang)
-                {
-                    return Ok(d.terms);
-                }
-            }
-            Ok(Vec::new())
+            Ok(overlay_entries(l, &paper, &pid, &lang))
         })
         .await
         .unwrap_or_default()
@@ -1145,7 +1157,17 @@ impl Glosses {
     }
 }
 
-/// 讀譯本與篇名（`command` 是記錄用的指令名稱）。
+/// 從呼叫者已上鎖的文獻庫讀譯本與篇名。
+fn overlay_and_title(
+    lib: &mut paperreader_core::local::LocalLibrary,
+    pid: &str,
+    mid: &str,
+) -> Result<(OverlayFile, Option<String>), paperreader_core::error::LibError> {
+    let (doc, _) = lib.read_overlay(pid, mid)?;
+    let (paper, _) = lib.get_paper(pid)?;
+    Ok((doc, paper.bib.title.filter(|t| !t.trim().is_empty())))
+}
+
 async fn read_doc(
     state: &AppState,
     command: &'static str,
@@ -1154,11 +1176,7 @@ async fn read_doc(
 ) -> ApiResult<(OverlayFile, Option<String>)> {
     let (pid, mid) = (paper_id.to_string(), material_id.to_string());
     state
-        .lib(command, move |l| {
-            let (doc, _) = l.read_overlay(&pid, &mid)?;
-            let (paper, _) = l.get_paper(&pid)?;
-            Ok((doc, paper.bib.title.filter(|t| !t.trim().is_empty())))
-        })
+        .lib(command, move |l| overlay_and_title(l, &pid, &mid))
         .await
 }
 
@@ -1185,13 +1203,16 @@ pub(crate) async fn fallback_offer(
 #[tauri::command]
 pub async fn translate_run(
     app: AppHandle,
+    opening_id: Option<String>,
     state: State<'_, AppState>,
     slot: State<'_, JobSlot<JobStatus>>,
     paper_id: String,
     material_id: String,
     service: String,
 ) -> ApiResult<()> {
+    let opening = opening_id.ok_or_else(stale_translation)?;
     let blank = |paper_id: &str, material_id: &str| JobStatus {
+        opening_id: opening.clone(),
         paper_id: paper_id.to_string(),
         material_id: material_id.to_string(),
         service: service.clone(),
@@ -1214,8 +1235,16 @@ pub async fn translate_run(
     let t = state.translate_settings();
     let prepared = async {
         let svc = find_service(&t, &service)?;
-        let (doc, title) = read_doc(&state, "translate_run", &paper_id, &material_id).await?;
+        let (pid, mid) = (paper_id.clone(), material_id.clone());
+        let (doc, title) = state
+            .lib_for_opening("translate_run", Some(opening.clone()), move |l| {
+                overlay_and_title(l, &pid, &mid)
+            })
+            .await?;
         let engine = engine_for(&app, &svc, &doc.target_lang).await?;
+        if state.current_opening().as_ref() != Some(&opening) {
+            return Err(stale_translation());
+        }
         Ok::<_, ApiError>((engine, doc, title, segment_service(&svc)))
     }
     .await;
@@ -1267,6 +1296,7 @@ pub async fn translate_run(
     let slot = slot.inner().clone();
     let state = state.inner().clone();
     tauri::async_runtime::spawn(async move {
+        let current = || state.current_opening().as_ref() == Some(&opening);
         let mut written = engine.paper_terms();
         // 一批結果寫進譯本；`final_pass` 是收尾重翻換掉的段落（不算進進度）
         let mut sink = |mut ev: BatchEvent, final_pass: bool| {
@@ -1293,22 +1323,14 @@ pub async fn translate_run(
                     }
                 });
             let updates = batch_updates(&ev.items, &done_before, &by);
-            let wrote = if updates.is_empty() && terms.is_none() {
+            // 只從工作原來的庫讀版本記號，段落與這一批術語同鎖寫入。
+            let wrote = state.with_lib_for_opening(Some(&opening), |l| {
+                if !updates.is_empty() || terms.is_some() {
+                    let (_, token) = l.read_overlay(&paper_id, &material_id)?;
+                    l.update_overlay(&paper_id, &material_id, &updates, terms.as_deref(), &token)?;
+                }
                 Ok(())
-            } else {
-                state
-                    .with_lib(|l| {
-                        let (_, token) = l.read_overlay(&paper_id, &material_id)?;
-                        l.update_overlay(
-                            &paper_id,
-                            &material_id,
-                            &updates,
-                            terms.as_deref(),
-                            &token,
-                        )
-                    })
-                    .map(|_| ())
-            };
+            });
             if wrote.is_ok() && terms.is_some() {
                 written = now;
             }
@@ -1324,8 +1346,11 @@ pub async fn translate_run(
                 }
             }
             publish(&slot, &status);
-            true
+            current()
         };
+        if !current() {
+            cancel.cancel();
+        }
         let summary = run_job(&engine, &params, pending, &cancel, |ev| sink(ev, false)).await;
         let mut final_summary = None;
         // 收尾重翻：翻完（沒有取消、沒有停下）才做，只對對話模型
@@ -1334,10 +1359,12 @@ pub async fn translate_run(
             && !summary.cancelled
             && summary.stopped.is_none()
             && !summary.sink_failed
-            && let Ok((doc, _)) = state.with_lib(|l| l.read_overlay(&paper_id, &material_id))
+            && let Ok((doc, _)) = state.with_lib_for_opening(Some(&opening), |l| {
+                l.read_overlay(&paper_id, &material_id)
+            })
         {
             let items = final_pass_items(&doc, &terms_in_use(&engine.paper_terms()));
-            if !items.is_empty() {
+            if !items.is_empty() && current() {
                 final_summary = Some(
                     run_final_pass(&engine, &params, items, &cancel, |ev| sink(ev, true)).await,
                 );
@@ -1352,27 +1379,61 @@ pub async fn translate_run(
             .stopped
             .or(final_summary.as_ref().and_then(|f| f.stopped));
         // 服務停擺（不是金鑰或設定的問題）：找依序的下一個服務，讓畫面問使用者要不要換
-        if stopped.is_some_and(offers_fallback) {
+        if stopped.is_some_and(offers_fallback) && current() {
             let next = state
                 .translate_settings()
                 .next_fallback(&status.service)
                 .cloned();
             status.fallback = fallback_offer(&app, next).await;
         }
+        if !current() {
+            status.state = JobState::Stopped;
+            status.reason = Some(ErrorKind::StaleLibrary);
+            status.fallback = None;
+        }
         publish(&slot, &status);
     });
     Ok(())
 }
 
+fn stale_translation() -> ApiError {
+    ApiError::new(ErrorKind::StaleLibrary, "translation opening changed")
+}
+
 /// 目前（或最近一次）翻譯工作的狀態；從沒有過就是 `null`。
 #[tauri::command]
-pub async fn translate_status(slot: State<'_, JobSlot<JobStatus>>) -> ApiResult<Option<JobStatus>> {
-    Ok(slot.status())
+pub async fn translate_status(
+    state: State<'_, AppState>,
+    slot: State<'_, JobSlot<JobStatus>>,
+    opening_id: Option<String>,
+) -> ApiResult<Option<JobStatus>> {
+    translation_status(&state, &slot, opening_id).await
+}
+
+async fn translation_status(
+    state: &AppState,
+    slot: &JobSlot<JobStatus>,
+    opening_id: Option<String>,
+) -> ApiResult<Option<JobStatus>> {
+    // 逐篇排程器只問忙碌與否。面板與背景期待另驗呼叫者起始代號。
+    let status = slot.status();
+    state
+        .run("translate_status", move |s| {
+            let active = s.current_opening();
+            if opening_id.is_some() && opening_id != active {
+                return Err(stale_translation());
+            }
+            Ok(status.filter(|j| Some(&j.opening_id) == active.as_ref()))
+        })
+        .await
 }
 
 #[tauri::command]
-pub async fn translate_cancel(slot: State<'_, JobSlot<JobStatus>>) -> ApiResult<()> {
-    slot.cancel();
+pub async fn translate_cancel(
+    slot: State<'_, JobSlot<JobStatus>>,
+    opening_id: Option<String>,
+) -> ApiResult<()> {
+    slot.cancel_for(&opening_id.ok_or_else(stale_translation)?);
     Ok(())
 }
 

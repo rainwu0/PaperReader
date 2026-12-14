@@ -1,7 +1,7 @@
 // 文獻庫與目錄在畫面這一側的狀態：向核心要結果，存起來給畫面用。不自己推算任何資料規則。
 
 import { useCallback, useRef, useState } from "react";
-import { api, AppError, type Group, type LibraryStatus, type PaperSummary } from "./api";
+import { api, AppError, type Group, type LibraryStatus, type PaperSummary, type RestoreResult } from "./api";
 
 export interface Library {
   /** `null`：還在讀（啟動中），或第一次讀就失敗了（看 `error`）。 */
@@ -17,8 +17,12 @@ export interface Library {
   error: AppError | null;
   /** 已經載入過之後重新讀取失敗：畫面上的目錄可能不是最新的。 */
   stale: boolean;
-  /** 重新向核心問文獻庫的狀況與目錄。 */
-  refresh: () => Promise<void>;
+  /** 只有核心確認已還原才換代。目錄接管前 status 為 null；失敗也不退回舊資料。 */
+  restored: RestoreResult | null;
+  /** 這次畫面持有的庫是否仍有效。跨 await 發送下一個命令前檢查，普通 refresh 不換代。 */
+  isCurrent: () => boolean;
+  /** 一般重讀與失敗重試都不傳參數；只有還原成功當下傳回執。 */
+  refresh: (receipt?: RestoreResult) => Promise<void>;
   /** 回到前景時：先重新掃描磁碟（別的工具可能改過檔案），再重新整理。 */
   foreground: () => Promise<void>;
 }
@@ -27,10 +31,11 @@ export interface Library {
  * 建立一個群組並把幾篇放進去（文獻資訊與首頁的多選共用）。群組建不成丟出錯誤；
  * 建好了但有幾篇放不進去時交回 `memberFailed`（群組照樣留著）。
  */
-export async function createGroupWith(name: string, paperIds: string[]): Promise<{ group: Group; memberFailed: boolean }> {
+export async function createGroupWith(name: string, paperIds: string[], isCurrent: () => boolean): Promise<{ group: Group; memberFailed: boolean }> {
   const group = await api.createGroup(name);
   let memberFailed = false;
   for (const id of paperIds) {
+    if (!isCurrent()) break;
     try {
       await api.setGroupMember(id, group.id, true);
     } catch {
@@ -55,15 +60,41 @@ export function useLibrary(): Library {
   const seq = useRef(0);
   const loaded = useRef(false);
 
-  const refresh = useCallback(async () => {
+  const [restored, setRestored] = useState<RestoreResult | null>(null);
+  const active = useRef<RestoreResult | null>(null);
+  const isCurrent = useCallback(() => active.current === restored, [restored]);
+
+  const refresh = useCallback(async (receipt?: RestoreResult) => {
+    // 舊畫面的回呼（例如復原完成、從背景回來）不得替新庫發起或搶走重試。
+    if (!isCurrent()) return;
     const mine = ++seq.current;
+    if (receipt && !receipt.cancelled) {
+      active.current = receipt;
+      setRestored(receipt);
+      loaded.current = false;
+      setStatus(null);
+      setPapers([]);
+      setGroups([]);
+      setContinueId(null);
+      setTrashCount(0);
+      setStale(false);
+    }
+    const target = loaded.current ? null : active.current;
+    if (target) setError(null);
     try {
       const st = await api.libraryStatus();
+      if (mine !== seq.current) return;
+      const open = st.state === "ready" || st.state === "read_only";
+      if (open && !st.openingId) throw new AppError("StaleLibrary", "");
+      // 路徑相同也可能已再次開庫，不能用另一代的快照結案。
+      if (target && (!open || st.path !== target.newPath || st.openingId !== target.openingId)) {
+        throw new AppError("StaleLibrary", "");
+      }
       let list: PaperSummary[] = [];
       let grp: Group[] = [];
       let cont: string | null = null;
       let trash = 0;
-      if (st.state === "ready" || st.state === "read_only") {
+      if (open) {
         const trashed = api.listTrash().then(
           (l) => l.length,
           () => 0,
@@ -94,9 +125,10 @@ export function useLibrary(): Library {
       if (loaded.current) setStale(true);
       else setError(asAppError(e));
     }
-  }, []);
+  }, [isCurrent]);
 
   const foreground = useCallback(async () => {
+    if (!isCurrent()) return;
     let rescanFailed = false;
     try {
       await api.rescan();
@@ -105,8 +137,8 @@ export function useLibrary(): Library {
       if (asAppError(e).kind !== "NoLibrary") rescanFailed = true;
     }
     await refresh();
-    if (rescanFailed) setStale(true);
-  }, [refresh]);
+    if (rescanFailed && isCurrent()) setStale(true);
+  }, [refresh, isCurrent]);
 
-  return { status, papers, groups, continueId, trashCount, error, stale, refresh, foreground };
+  return { status, papers, groups, continueId, trashCount, error, stale, restored, isCurrent, refresh, foreground };
 }

@@ -9,6 +9,8 @@ export const generateStrings = {
   "backup.restore": "從備份檔還原",
   "backup.export.busy": "正在匯出備份檔…",
   "backup.restore.busy": "正在從備份檔還原…",
+  "backup.restore.reading": "已從備份檔還原，正在讀取新文獻庫…",
+  "backup.restore.readFailed": "已從備份檔還原，但讀不到新文獻庫。請再試一次，不必重新還原。",
   "backup.export.failed.title": "沒有匯出備份檔",
   "backup.restore.failed.title": "沒有從備份檔還原",
 

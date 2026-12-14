@@ -140,7 +140,7 @@ const filled = (s: string | null | undefined) => typeof s === "string" && s.trim
  * `bib.ids`：從 PDF 自帶資訊、XMP、第一頁抽 DOI、arXiv 編號、年份，經核心的 `fill_bib_blanks` 只補空著的欄位
  * （不改書目的時間）。arXiv 編號寫成 `url`（`https://arxiv.org/abs/<編號>`）。什麼都沒抽到也算做過。
  */
-export function bibIdsTask(fill: (paperId: string, f: BibFill) => Promise<boolean>): BuiltinTask {
+export function bibIdsTask(fill: (paperId: string, f: BibFill, signal: AbortSignal) => Promise<boolean>): BuiltinTask {
   return {
     id: "bib.ids",
     version: 1,
@@ -150,7 +150,7 @@ export function bibIdsTask(fill: (paperId: string, f: BibFill) => Promise<boolea
       const f = bibFromInput(input);
       if (f.year === null && f.doi === null && f.url === null) return;
       if (signal.aborted) throw new Stopped();
-      await fill(input.paperId, f);
+      await fill(input.paperId, f, signal);
     },
   };
 }
@@ -302,7 +302,7 @@ export interface PerPaperDeps {
   loadRecord(): Promise<unknown>;
   saveRecord(rec: PerPaperRecord): Promise<void>;
   /** 經共用的 PDF 佇列（背景）開這篇的原文、做一件事、收掉。打不開時丟出 `SourceUnusable` 或指令的錯誤。 */
-  withSource<T>(paper: PaperRef, work: (src: OpenedSource) => Promise<T>): Promise<T>;
+  withSource<T>(paper: PaperRef, work: (src: OpenedSource) => Promise<T>, signal: AbortSignal): Promise<T>;
   /** 記下原文的頁數（寫參考文獻清單之前要知道）。 */
   setPages(paperId: string, materialId: string, pages: number): Promise<void>;
   /** 現在不能做的原因（在背景、有產生的工作、剛要了縮圖）；可以做交回 `null`。閱讀畫面的暫停由排程自己記。 */
@@ -350,6 +350,8 @@ function samePending(a: Record<string, number>, b: Record<string, number>): bool
 }
 
 export class PerPaperScheduler {
+  // 暫停只中止目前的 PDF；換庫還要作廢尚在取得目錄、紀錄、抽取狀態或關檔的整步。
+  private generation = 0;
   private record: PerPaperRecord | null = null;
   private paused = false;
   private holds = 0;
@@ -396,7 +398,8 @@ export class PerPaperScheduler {
   /** 這一篇在 `until` 結束之前不排進來（剛加入、還在補篇名與作者）。結束後下一步重讀目錄，先做它。 */
   defer(paperId: string, until: Promise<unknown>): void {
     const p = until.catch(() => {}).finally(() => {
-      if (this.deferred.get(paperId) === p) this.deferred.delete(paperId);
+      if (this.deferred.get(paperId) !== p) return;
+      this.deferred.delete(paperId);
       this.round = null;
     });
     this.deferred.set(paperId, p);
@@ -405,11 +408,15 @@ export class PerPaperScheduler {
 
   /** 換了文獻庫：紀錄每個文獻庫一份，下一步重新讀。 */
   reset(): void {
+    this.generation++;
     this.stopCurrent();
+    this.deferred.clear();
     this.record = null;
     this.round = null;
     this.unsaved = 0;
+    this.savedAt = 0;
     this.failedThisRun.clear();
+    this.setProgress({ done: 0, total: 0, paused: this.paused, pending: {} });
   }
 
   /** 叫正在做的那一篇停下（下次從頭做，不算失敗）。 */
@@ -446,7 +453,7 @@ export class PerPaperScheduler {
       } catch {
         raw = null;
       }
-      this.record = parseRecord(raw);
+      return parseRecord(raw);
     }
     return this.record;
   }
@@ -479,8 +486,9 @@ export class PerPaperScheduler {
    * `doneFor` 只問紀錄裡那件還沒做完的篇，一篇都沒有就不問（`text_states` 要讀檔）；
    * 它說做過的記成 `done`（那時的原文指紋、那件的版本），下一輪就不再問（紀錄不見、別台抽過的只讀一次檔頭）。
    */
-  private async startRound(rec: PerPaperRecord): Promise<Round> {
+  private async startRound(rec: PerPaperRecord, generation: number): Promise<Round | null> {
     const papers = await this.deps.listPapers();
+    if (generation !== this.generation) return null;
     const external = new Map<string, Set<string> | null>();
     for (const t of this.tasks()) {
       if (!t.doneFor) continue;
@@ -495,6 +503,7 @@ export class PerPaperScheduler {
       } catch {
         done = null;
       }
+      if (generation !== this.generation) return null;
       external.set(t.id, done);
       for (const p of ask) {
         if (!done?.has(p.id)) continue;
@@ -556,10 +565,16 @@ export class PerPaperScheduler {
   /** 做一步：這一輪的下一篇，做完它（或被叫停）。這一輪做完了交回 `nothing`，下一步開新的一輪。 */
   async step(): Promise<StepResult> {
     if (this.holds > 0) return "busy";
+    const generation = this.generation;
     if (!this.paused && (await this.deps.busyReason())) return "busy";
+    if (generation !== this.generation) return "stopped";
     const rec = await this.loadRecord();
+    if (generation !== this.generation) return "stopped";
+    this.record = rec;
     if (!this.round) {
-      this.round = await this.startRound(rec);
+      const nextRound = await this.startRound(rec, generation);
+      if (!nextRound || generation !== this.generation) return "stopped";
+      this.round = nextRound;
       if (this.savedAt === 0) this.savedAt = Date.now();
     }
     const round = this.round;
@@ -576,6 +591,7 @@ export class PerPaperScheduler {
     }
     if (this.paused || this.holds > 0) return "busy";
     const outcome = await this.runPaper(next.paper, next.tasks);
+    if (generation !== this.generation) return "stopped";
     if (outcome === "stopped") {
       // 被叫停時，已經做完的那幾件也記下來；這一篇留在隊伍前面，下一步從頭做
       await this.saveRecord(rec, true);
@@ -615,13 +631,15 @@ export class PerPaperScheduler {
       await Promise.race([
         timeout,
         this.deps.withSource(paper, async (src) => {
+          if (ctrl.signal.aborted) throw new Stopped();
           // 有一件要版面分析或要每頁的文字就讀全部的頁，一篇只讀一次；原文的頁數還不知道先記下（寫入要它）
           const layout = tasks.some((t) => t.needsLayout);
           const wantPages = tasks.some((t) => t.needsPages);
           const allPages = layout || wantPages;
           if (allPages && paper.source.pages === null) await this.deps.setPages(paper.id, paper.source.materialId, src.numPages);
+          if (ctrl.signal.aborted) throw new Stopped();
           const pages = await src.readPages(allPages ? src.numPages : 1, stop);
-          if (pages === null) throw new Stopped();
+          if (pages === null || ctrl.signal.aborted) throw new Stopped();
           const firstPageText = pageText(pages[0]?.items ?? []);
           const noText = pages.every((p) => p.items.every((it) => it.str.trim() === ""));
           const input: PerPaperInput = {
@@ -650,7 +668,7 @@ export class PerPaperScheduler {
             }
             finished.add(t.id);
           }
-        }),
+        }, ctrl.signal),
       ]);
       return "worked";
     } catch (e) {

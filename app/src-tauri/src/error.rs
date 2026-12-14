@@ -20,6 +20,10 @@ pub enum ErrorKind {
     Io,
     /// 文獻庫還沒建立或還打不開。
     NoLibrary,
+    /// 工作沒有開庫身分，或原來開啟的文獻庫已被換下。
+    StaleLibrary,
+    /// 原來的重點筆記尚未完全收尾；不得切換文獻庫。
+    DigestBusy,
     /// 選到的檔案不是 PDF。
     NotPdf,
     /// 這個平台做不到（不是 Android）。

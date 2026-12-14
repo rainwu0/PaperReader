@@ -14,8 +14,8 @@ use paperreader_core::jsonio::write_json_atomic;
 use paperreader_core::local::LocalLibrary;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tauri_plugin_paperreader::StorageInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -306,6 +306,8 @@ pub enum LibraryState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryStatus {
+    /// 本次開庫的身分，不是文獻庫或資料夾的識別碼。未開庫時為 null。
+    pub opening_id: Option<String>,
     pub state: LibraryState,
     pub storage: Option<Storage>,
     /// 文獻庫的路徑；還沒建立時是 `null`。顯示在設定頁，不進日誌。
@@ -325,9 +327,35 @@ pub enum ArchiveKind {
     Sync,
 }
 
+/// 選檔前綁定本次還原；不持鎖等系統選檔。選檔後在放置那把鎖內重新比對。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RestorePlan {
+    opening_id: Option<String>,
+    storage_if_none: Option<Storage>,
+    path: PathBuf,
+    existed: bool,
+}
+
+/// 首次只能直接還原到不存在或真正空的資料夾。不能把 library.json 當空骨架。
+fn first_destination(path: &Path) -> ApiResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta)
+            if meta.is_dir() && std::fs::read_dir(path).is_ok_and(|mut r| r.next().is_none()) =>
+        {
+            Ok(true)
+        }
+        _ => Err(ApiError::new(
+            ErrorKind::StaleLibrary,
+            "restore target occupied",
+        )),
+    }
+}
+
 /// 還原或加入的結果與放的位置。
 #[derive(Debug)]
 pub struct Placed {
+    pub opening_id: String,
     pub report: paperreader_core::store::RestoreReport,
     pub kind: ArchiveKind,
     /// 原本的文獻庫還留在這裡（目前的文獻庫不是空的，新的放在旁邊）；放在原位時是 `None`。
@@ -539,6 +567,63 @@ struct SettingsBox {
 struct LibSlot {
     lib: Option<LocalLibrary>,
     path: Option<PathBuf>,
+    opening_id: Option<String>,
+    serial: u64,
+    digest: Weak<DigestPermit>,
+}
+
+/// 活動權不持有 mutex。最後一份強參照離開（含已排程的寫入）才允許切庫。
+pub(crate) struct DigestPermit {
+    opening: String,
+    phase: AtomicU8,
+}
+
+impl DigestPermit {
+    const RUNNING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    /// 取消和進入不可逆的寫入區只能有一方先成功。不清除活動權。
+    pub(crate) fn request_cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                Self::RUNNING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == Self::CANCELLED
+    }
+}
+
+impl LibSlot {
+    fn require_digest_idle(&self) -> ApiResult<()> {
+        if self.digest.upgrade().is_some() {
+            return Err(ApiError::new(
+                ErrorKind::DigestBusy,
+                "digest is still active",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 呼叫端已持有庫鎖。每次實際開啟都換代，即使路徑、library id 完全相同。
+    /// 序號在此 slot 內不重用，隨機部分跨程序區隔；不寫進檔案或備份。
+    fn install(&mut self, lib: LocalLibrary, path: PathBuf) -> String {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .expect("library opening overflow");
+        let opening = format!("{}:{}", new_id(), self.serial);
+        self.lib = Some(lib);
+        self.path = Some(path);
+        self.opening_id = Some(opening.clone());
+        opening
+    }
 }
 
 struct Shared {
@@ -546,6 +631,8 @@ struct Shared {
     settings: Mutex<SettingsBox>,
     /// 啟動時設定檔壞了、已復原：畫面要告知一次。
     recovered: AtomicBool,
+    // 啟動通知只能領一次；不能因通知被領走就把復原過設定的裝置視為首次。
+    recovered_at_start: bool,
     /// 取文獻庫的次數（`lock_lib` 每用一次加一）。外掛的指令拿它判斷要不要比對目錄摘要。
     lib_uses: AtomicU64,
     /// 搬到共用空間的進度與取消。
@@ -571,6 +658,7 @@ impl AppState {
                 path: settings_path,
             }),
             recovered: AtomicBool::new(recovered),
+            recovered_at_start: recovered,
             lib_uses: AtomicU64::new(0),
             moving: MoveCtl::default(),
         }))
@@ -644,6 +732,116 @@ impl AppState {
     {
         let s = self.clone();
         blocking(move || f(&s)).await.map_err(|e| e.log(command))
+    }
+
+    /// 來自畫面的寫入必須綁定工作建立時的開庫身分；不可在排隊或執行時補抓最新值。
+    /// 驗代和操作在同一次持鎖內完成，拒絕時不呼叫 f。
+    pub async fn lib_for_opening<T, F>(
+        &self,
+        command: &'static str,
+        opening_id: Option<String>,
+        f: F,
+    ) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut LocalLibrary) -> Result<T, LibError> + Send + 'static,
+    {
+        self.run(command, move |s| {
+            s.with_lib_for_opening(opening_id.as_deref(), f)
+        })
+        .await
+    }
+
+    /// 同步的批次回填也必須在驗代的同一把鎖裡取資料；不可先看代號再另取庫。
+    pub(crate) fn with_lib_for_opening<T>(
+        &self,
+        opening_id: Option<&str>,
+        f: impl FnOnce(&mut LocalLibrary) -> Result<T, LibError>,
+    ) -> ApiResult<T> {
+        #[cfg(test)]
+        tests::native_xy::mark(self, "W.accepted");
+        let mut slot = self.lock_lib();
+        #[cfg(test)]
+        tests::native_xy::mark(self, "W.locked");
+        if opening_id.is_none() || opening_id != slot.opening_id.as_deref() {
+            return Err(ApiError::new(
+                ErrorKind::StaleLibrary,
+                "library opening changed",
+            ));
+        }
+        #[cfg(test)]
+        tests::native_xy::mark(self, "W.before_data");
+        let lib = slot.lib.as_mut().ok_or_else(ApiError::no_library)?;
+        f(lib).map_err(ApiError::from)
+    }
+
+    /// 登記前才申請。與還原、加入、搬移共用同一把庫鎖，不在這裡拿工作槽的鎖。
+    pub(crate) async fn claim_digest(&self, opening: String) -> ApiResult<Arc<DigestPermit>> {
+        self.run("digest_claim", move |s| {
+            let mut slot = s.lock_lib_quiet();
+            if slot.opening_id.as_ref() != Some(&opening) || slot.lib.is_none() {
+                return Err(ApiError::new(
+                    ErrorKind::StaleLibrary,
+                    "digest opening changed",
+                ));
+            }
+            slot.require_digest_idle()?;
+            let permit = Arc::new(DigestPermit {
+                opening,
+                phase: AtomicU8::new(DigestPermit::RUNNING),
+            });
+            slot.digest = Arc::downgrade(&permit);
+            Ok(permit)
+        })
+        .await
+    }
+
+    pub(crate) fn current_opening(&self) -> Option<String> {
+        self.lock_lib_quiet().opening_id.clone()
+    }
+
+    /// 排入背景的閉包也持有強參照。驗代、確認權屬、最後一次接受取消、建立和回收都在同次持鎖內。
+    pub(crate) async fn commit_digest<T, F>(
+        &self,
+        permit: Arc<DigestPermit>,
+        f: F,
+    ) -> ApiResult<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut LocalLibrary) -> Result<T, LibError> + Send + 'static,
+    {
+        self.run("digest_write", move |s| {
+            let mut slot = s.lock_lib();
+            if slot.opening_id.as_ref() != Some(&permit.opening)
+                || !slot
+                    .digest
+                    .upgrade()
+                    .is_some_and(|owner| Arc::ptr_eq(&owner, &permit))
+            {
+                return Err(ApiError::new(
+                    ErrorKind::StaleLibrary,
+                    "digest no longer owns library",
+                ));
+            }
+            match permit.phase.compare_exchange(
+                DigestPermit::RUNNING,
+                DigestPermit::COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {}
+                Err(DigestPermit::CANCELLED) => return Ok(None),
+                Err(_) => {
+                    return Err(ApiError::new(
+                        ErrorKind::Conflict,
+                        "digest already committed",
+                    ));
+                }
+            }
+            let lib = slot.lib.as_mut().ok_or_else(ApiError::no_library)?;
+            f(lib).map(Some).map_err(ApiError::from)
+        })
+        .await
     }
 
     /// 在背景執行緒上對開著的文獻庫做一件事（`with_lib`），失敗時記下種類。
@@ -764,6 +962,7 @@ impl AppState {
             _ => None,
         };
         Ok(LibraryStatus {
+            opening_id: slot.opening_id.clone(),
             state,
             storage,
             path,
@@ -803,6 +1002,7 @@ impl AppState {
             let (Some(lib), Some(root)) = (slot.lib.as_ref(), slot.path.as_ref()) else {
                 return Err(ApiError::no_library());
             };
+            slot.require_digest_idle()?;
             let empty = library_is_empty(lib, root)?;
             if self.storage() != Some(Storage::Private) || !empty {
                 return Err(ApiError::new(
@@ -924,6 +1124,7 @@ impl AppState {
     /// 開啟並記住位置。順序：先開、再存設定、設定存好了才把文獻庫放進狀態。
     /// 任何一步失敗，狀態與設定都維持原樣（畫面看到的錯誤與之後問到的狀況一致）。
     fn open_into(&self, slot: &mut LibSlot, storage: Storage, info: &StorageInfo) -> ApiResult<()> {
+        slot.require_digest_idle()?;
         let dir = dir_of(storage, info);
         let mut lib = LocalLibrary::open(&dir, &self.device_id())?;
         set_labels(&mut lib);
@@ -933,17 +1134,16 @@ impl AppState {
                 s.library_dir = None;
             })?;
         }
-        slot.lib = Some(lib);
-        slot.path = Some(dir);
+        slot.install(lib, dir);
         Ok(())
     }
 
     /// 開啟換過位置的文獻庫（不改設定）。
     fn open_dir(&self, slot: &mut LibSlot, dir: &Path) -> ApiResult<()> {
+        slot.require_digest_idle()?;
         let mut lib = LocalLibrary::open(dir, &self.device_id())?;
         set_labels(&mut lib);
-        slot.lib = Some(lib);
-        slot.path = Some(dir.to_path_buf());
+        slot.install(lib, dir.to_path_buf());
         Ok(())
     }
 
@@ -969,6 +1169,80 @@ impl AppState {
         self.with_lib(|l| l.export_backup(out, progress))
     }
 
+    /// 選檔前只查驗，不呼叫會接回文獻庫的 status，也不建立空庫。
+    pub(crate) fn prepare_restore(
+        &self,
+        info: &StorageInfo,
+        opening_id: Option<&str>,
+        storage_if_none: Option<Storage>,
+    ) -> ApiResult<RestorePlan> {
+        self.restore_plan(&self.lock_lib(), info, opening_id, storage_if_none)
+    }
+
+    fn restore_plan(
+        &self,
+        slot: &LibSlot,
+        info: &StorageInfo,
+        opening_id: Option<&str>,
+        storage_if_none: Option<Storage>,
+    ) -> ApiResult<RestorePlan> {
+        let stale = || ApiError::new(ErrorKind::StaleLibrary, "restore destination changed");
+        let settings = self.lock_settings();
+        let saved = &settings.settings;
+        let storage = match (opening_id, storage_if_none) {
+            (Some(id), None) if slot.lib.is_some() && slot.opening_id.as_deref() == Some(id) => {
+                saved.storage.ok_or_else(stale)?
+            }
+            (None, Some(s))
+                if slot.lib.is_none()
+                    && slot.path.is_none()
+                    && slot.opening_id.is_none()
+                    && slot.serial == 0
+                    && !self.0.recovered_at_start
+                    && saved.storage.is_none()
+                    && saved.library_dir.is_none()
+                    && saved.pending_move.is_none()
+                    && saved.move_cleanup.is_none() =>
+            {
+                s
+            }
+            _ => return Err(stale()),
+        };
+        if storage == Storage::Shared && !info.all_files_access {
+            return Err(ApiError::new(
+                ErrorKind::PermissionDenied,
+                "shared storage unavailable",
+            ));
+        }
+        let path = saved
+            .library_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir_of(storage, info));
+        drop(settings);
+        let existed = if storage_if_none.is_some() {
+            if location::storage_after_permission_step(info.all_files_access) != storage {
+                return Err(stale());
+            }
+            // 有共用權限時也不能悄悄跨過專屬空間的舊資料。沒權限不探查共用位置。
+            if storage == Storage::Shared {
+                first_destination(Path::new(&info.private_dir))?;
+            }
+            first_destination(&path)?
+        } else {
+            if slot.path.as_ref() != Some(&path) || !path.join("library.json").is_file() {
+                return Err(stale());
+            }
+            true
+        };
+        Ok(RestorePlan {
+            opening_id: opening_id.map(str::to_owned),
+            storage_if_none,
+            path,
+            existed,
+        })
+    }
+
     /// 從備份檔還原（`accept_sync` 時也接受同步包，即「從另一台加入」），成功後把文獻庫換過去。
     ///
     /// 放在哪裡：
@@ -985,7 +1259,42 @@ impl AppState {
         storage_if_none: Option<Storage>,
         accept_sync: bool,
     ) -> ApiResult<Placed> {
+        self.place_checked(archive, info, storage_if_none, accept_sync, None)
+    }
+
+    pub(crate) fn restore_prepared(
+        &self,
+        archive: &Path,
+        info: &StorageInfo,
+        plan: RestorePlan,
+    ) -> ApiResult<Placed> {
+        self.place_checked(archive, info, plan.storage_if_none, false, Some(plan))
+    }
+
+    fn place_checked(
+        &self,
+        archive: &Path,
+        info: &StorageInfo,
+        storage_if_none: Option<Storage>,
+        accept_sync: bool,
+        plan: Option<RestorePlan>,
+    ) -> ApiResult<Placed> {
+        #[cfg(test)]
+        tests::native_xy::mark(self, "R.before_lock");
         let mut slot = self.lock_lib();
+        #[cfg(test)]
+        tests::native_xy::mark(self, "R.locked");
+        slot.require_digest_idle()?;
+        if let Some(expected) = &plan {
+            let current =
+                self.restore_plan(&slot, info, expected.opening_id.as_deref(), storage_if_none)?;
+            if &current != expected {
+                return Err(ApiError::new(
+                    ErrorKind::StaleLibrary,
+                    "restore target changed",
+                ));
+            }
+        }
         let device = self.device_id();
         // 開著文獻庫時照它的空間；還沒有時照指定的，沒指定照原本記得的，都沒有就看權限
         let storage = match (&slot.lib, self.storage()) {
@@ -1002,7 +1311,9 @@ impl AppState {
         }
         let official = dir_of(storage, info);
         // 目前的位置與它是不是空的
+        let first = plan.is_some() && slot.lib.is_none();
         let (current, current_empty) = match (&slot.lib, &slot.path) {
+            _ if first => (official.clone(), false),
             (Some(lib), Some(path)) => {
                 let no_groups = lib.list_groups().is_ok_and(|(g, _)| g.is_empty());
                 (path.clone(), no_groups && only_empty_skeleton(path))
@@ -1011,8 +1322,8 @@ impl AppState {
         };
 
         let ((report, kind), final_dir, old) =
-            if slot.lib.is_none() && absent_or_empty_dir(&official) {
-                // 還沒有文獻庫、正式位置是空的：直接放進去
+            if first || (slot.lib.is_none() && absent_or_empty_dir(&official)) {
+                // 首次還原一律由核心再驗空位；不能改走換位或旁置。
                 let r = unpack(archive, &official, &device, accept_sync)?;
                 (r, official.clone(), None)
             } else {
@@ -1025,6 +1336,7 @@ impl AppState {
                     // 先關掉目前那個空的，再換位；換不成就用旁邊那個新資料夾
                     slot.lib = None;
                     slot.path = None;
+                    slot.opening_id = None;
                     let aside = parent.join(format!("{REPLACED_PREFIX}{}", new_id()));
                     let swapped = if current.exists() {
                         std::fs::rename(&current, &aside).is_ok()
@@ -1060,9 +1372,11 @@ impl AppState {
             s.storage = Some(storage);
             s.library_dir = custom;
         })?;
-        slot.lib = Some(lib);
-        slot.path = Some(final_dir.clone());
+        let opening_id = slot.install(lib, final_dir.clone());
+        #[cfg(test)]
+        tests::native_xy::mark(self, "R.committed");
         Ok(Placed {
+            opening_id,
             report,
             kind,
             old,
@@ -1375,6 +1689,7 @@ impl AppState {
         hook: &mut dyn FnMut(MoveStep, &Path),
     ) -> ApiResult<MoveOutcome> {
         let mut slot = self.lock_lib();
+        slot.require_digest_idle()?;
         // 拿到鎖才歸零：同時有第二次呼叫時，不蓋掉正在搬的那一次的進度與取消
         let m = &self.0.moving;
         m.cancel.store(false, Ordering::SeqCst);
@@ -1567,8 +1882,7 @@ impl AppState {
                 return Err(e);
             }
         };
-        drop(slot.lib.replace(new_lib));
-        slot.path = Some(target.to_path_buf());
+        slot.install(new_lib, target.to_path_buf());
 
         // 5. 刪舊的與暫存。刪不成不算失敗：新的已經在用（規則 5）；紀錄留著，下次開應用時接著刪
         self.set_move_step(MoveStep::Clean);
@@ -1740,6 +2054,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod first_restore;
+    pub(super) mod native_xy;
 
     fn info(root: &Path, all_files: bool) -> StorageInfo {
         StorageInfo {
@@ -1808,6 +2124,90 @@ mod tests {
         // 重開應用：從設定檔接回
         let st2 = state(dir.path());
         assert_eq!(st2.status(&i).unwrap().state, LibraryState::Ready);
+    }
+
+    #[tokio::test]
+    async fn digest_blocks_switches_until_last_writer_even_after_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let i = info(dir.path(), true);
+        let st = state(dir.path());
+        let x = st.create(Storage::Private, &i).unwrap().opening_id.unwrap();
+        let archive = dir.path().join("backup.zip");
+        st.export_backup(&archive, &mut |_, _| {}).unwrap();
+        let active = st.claim_digest(x.clone()).await.unwrap();
+        let writer = active.clone();
+        assert!(active.request_cancel());
+        drop(active);
+        assert_eq!(
+            st.claim_digest(x.clone()).await.err().unwrap().kind,
+            ErrorKind::DigestBusy
+        );
+        for join in [false, true] {
+            let result = st.place_archive(&archive, &i, None, join);
+            assert_eq!(result.err().unwrap().kind, ErrorKind::DigestBusy);
+        }
+        assert_eq!(
+            st.create(Storage::Shared, &i).err().unwrap().kind,
+            ErrorKind::DigestBusy
+        );
+        assert_eq!(
+            st.switch_to_shared(&i).err().unwrap().kind,
+            ErrorKind::DigestBusy
+        );
+        let moved = st.move_to_shared(&i, &no_limit, &mut |_, _| panic!("started move"));
+        assert_eq!(moved.err().unwrap().kind, ErrorKind::DigestBusy);
+        assert!(!dir.path().join("Documents").exists());
+        assert_eq!(st.status(&i).unwrap().opening_id.as_ref(), Some(&x));
+        let result = st
+            .commit_digest::<(), _>(writer, |_| panic!("cancelled"))
+            .await;
+        assert!(result.unwrap().is_none());
+        let y = st.place_archive(&archive, &i, None, false).unwrap();
+        assert_ne!(x, y.opening_id);
+        assert_eq!(
+            st.claim_digest(x).await.err().unwrap().kind,
+            ErrorKind::StaleLibrary
+        );
+        let fresh = st.claim_digest(y.opening_id).await.unwrap();
+        assert_eq!(
+            st.commit_digest(fresh.clone(), |_| Ok(17)).await.unwrap(),
+            Some(17)
+        );
+        assert!(!fresh.request_cancel());
+        let again = st
+            .commit_digest::<(), _>(fresh, |_| panic!("replayed"))
+            .await;
+        assert_eq!(again.unwrap_err().kind, ErrorKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn digest_rechecks_both_opening_and_owner_before_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let i = info(dir.path(), false);
+        let st = state(dir.path());
+        let x = st.create(Storage::Private, &i).unwrap();
+        let y = st.create(Storage::Private, &i).unwrap();
+        assert_eq!(x.path, y.path);
+        assert_ne!(x.opening_id, y.opening_id);
+        let active = st
+            .claim_digest(y.opening_id.clone().unwrap())
+            .await
+            .unwrap();
+        for opening in [x.opening_id, y.opening_id] {
+            // 即使能拿到字串，過期或不是登記的那份權都不能寫入。
+            let other = Arc::new(DigestPermit {
+                opening: opening.unwrap(),
+                phase: AtomicU8::new(DigestPermit::RUNNING),
+            });
+            let denied = st
+                .commit_digest::<(), _>(other, |_| panic!("wrong owner"))
+                .await;
+            assert_eq!(denied.unwrap_err().kind, ErrorKind::StaleLibrary);
+        }
+        assert_eq!(
+            st.commit_digest(active, |_| Ok(true)).await.unwrap(),
+            Some(true)
+        );
     }
 
     #[test]

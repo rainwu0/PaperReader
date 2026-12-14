@@ -8,7 +8,7 @@
 // 讀檔、改段落只有這一份：譯文檢視、疊譯文、PDF 上的小框看到的是同一份內容，改了到處都是改過的。
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { api, AppError, type Material, type OverlayFile, type OverlaySegment } from "../../api";
+import { api, AppError, type Material, type OverlayFile, type OverlaySegment, type PdfBuildScope } from "../../api";
 import { isGeneratedPdf } from "../../api/types";
 import type { RegionCard } from "../../ext/types";
 import { useViewportSize } from "../../hooks";
@@ -85,7 +85,13 @@ export interface Rebuild {
 }
 
 /** 譯文改過之後，由它產生的譯本 PDF 要不要更新、更新到哪裡了。 */
-export function useRebuild(paperId: string, overlayId: string | undefined, doc: OverlayFile | null, materials: readonly Material[]): Rebuild {
+export function useRebuild(
+  scope: PdfBuildScope,
+  paperId: string,
+  overlayId: string | undefined,
+  doc: OverlayFile | null,
+  materials: readonly Material[],
+): Rebuild {
   const pdf = materials.filter((m) => isGeneratedPdf(m) && m.provenance?.generated_from === overlayId).at(-1);
   const state = useSyncExternalStore(subscribeBuild, getBuild);
   const build = state.phase !== "idle" && state.paperId === paperId && state.overlayId === overlayId ? state : null;
@@ -100,7 +106,7 @@ export function useRebuild(paperId: string, overlayId: string | undefined, doc: 
   const made = [pdf?.provenance?.time, builtAt].filter((x): x is string => !!x).sort().at(-1);
   const behind = !!pdf && !!doc && build?.phase !== "working" && pdfBehind(doc.segments, made);
   const run = () => {
-    if (overlayId) void startBuild(paperId, overlayId);
+    if (overlayId && getBuild() === state) void startBuild(scope, paperId, overlayId);
   };
   return { pdf, behind, build, run };
 }

@@ -10,10 +10,10 @@
 
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { FORM_OVERLAY, isGeneratedPdf, ROLE_TRANSLATION } from "../../api/types";
-import { api, AppError, type JobStatus, type OverlayFile, type PaperDetail, type TranslateServiceView } from "../../api";
+import { api, AppError, forOpening, type JobStatus, type OverlayFile, type PaperDetail, type TranslateServiceView } from "../../api";
 import type { Nav, SheetKind } from "../../nav";
 import { errorReason, t, type StringKey } from "../../strings";
-import { cancelBuild, expectTranslation, getBuild, startBuild, subscribeBuild } from "../../translate/autoBuild";
+import { expectTranslation, getBuild, startBuild, subscribeBuild } from "../../translate/autoBuild";
 import { Button, CheckRow, Details, ErrorNotice, InfoTip, KindNotice, Screen, Segmented } from "../../ui/components";
 import { useAddTranslation } from "../add/useAddTranslation";
 import { engineSummary, ModelAsk, ModelProgress, useOnDevice } from "./localEngine";
@@ -70,7 +70,7 @@ function BuildStatus(props: { paperId: string; onOpen: (materialId: string) => v
         <p>{t(`generate.build.working.${b.stage}` as StringKey, { n: b.n, total: b.total })}</p>
         <ProgressBar n={b.n} total={b.total} />
         <div className="gen-actions">
-          <Button block onClick={cancelBuild}>
+          <Button block onClick={b.cancel}>
             {t("common.cancel")}
           </Button>
         </div>
@@ -102,6 +102,8 @@ function BuildStatus(props: { paperId: string; onOpen: (materialId: string) => v
 type GenKind = "translation" | "digest";
 
 export function Generate(props: {
+  openingId: string | null;
+  isCurrent: () => boolean;
   nav: Nav;
   paperId: string;
   /** 一打開就在哪一種（沒給是譯本；重點筆記正在做時自動切過去）。 */
@@ -112,11 +114,12 @@ export function Generate(props: {
   /** 短暫的提示（App 的那一個）。 */
   toast: (message: string) => void;
 }) {
+  const [digest] = useState(() => forOpening(props.openingId, props.isCurrent));
   const [kind, setKind] = useState<GenKind>(props.kind ?? "translation");
   // 這篇的重點筆記正在做，或停下來等「要不要換備用服務」的回答：直接到那一邊
   useEffect(() => {
     let alive = true;
-    void api
+    void digest
       .digestStatus()
       .then((s) => {
         if (alive && s && s.paperId === props.paperId && (s.state === "running" || (s.state === "stopped" && s.fallback))) setKind("digest");
@@ -125,7 +128,7 @@ export function Generate(props: {
     return () => {
       alive = false;
     };
-  }, [props.paperId]);
+  }, [props.paperId, digest]);
   const kindSwitch = (
     <Segmented
       className="gen-kind"
@@ -139,12 +142,14 @@ export function Generate(props: {
     />
   );
   if (kind === "digest") {
-    return <DigestGenerate nav={props.nav} paperId={props.paperId} kindSwitch={kindSwitch} />;
+    return <DigestGenerate digest={digest} nav={props.nav} paperId={props.paperId} kindSwitch={kindSwitch} />;
   }
-  return <TranslateGenerate {...props} kindSwitch={kindSwitch} />;
+  return <TranslateGenerate key={props.openingId} {...props} kindSwitch={kindSwitch} />;
 }
 
 function TranslateGenerate(props: {
+  openingId: string | null;
+  isCurrent: () => boolean;
   nav: Nav;
   paperId: string;
   sheet: SheetKind | null;
@@ -153,6 +158,7 @@ function TranslateGenerate(props: {
   kindSwitch: ReactNode;
 }) {
   const { nav, paperId } = props;
+  const [scope] = useState(() => forOpening(props.openingId, props.isCurrent));
   const od = useOnDevice();
   const engines = useEngines();
   const [consent, setConsent] = useState(false);
@@ -171,6 +177,7 @@ function TranslateGenerate(props: {
   const [pending, setPending] = useState<{ service: string; resume: string | null; downloaded: boolean } | null>(null);
 
   const loadExisting = async (d: PaperDetail) => {
+    if (!scope.isCurrent()) return;
     const overlays = d.paper.materials.filter((m) => m.role === ROLE_TRANSLATION && m.form === FORM_OVERLAY);
     const last = overlays[overlays.length - 1];
     if (!last) {
@@ -179,17 +186,17 @@ function TranslateGenerate(props: {
     }
     try {
       const doc = await api.readOverlay(paperId, last.id);
-      if (g.alive.current) setExisting({ materialId: last.id, doc });
+      if (scope.isCurrent() && g.alive.current) setExisting({ materialId: last.id, doc });
     } catch {
-      if (g.alive.current) setExisting(null);
+      if (scope.isCurrent() && g.alive.current) setExisting(null);
     }
   };
 
   const g = useGenerateJob<JobStatus>({
     nav,
     paperId,
-    status: api.translateStatus,
-    cancel: api.translateCancel,
+    status: scope.translateStatus,
+    cancel: scope.translateCancel,
     // 照上次用的服務選好
     onConfig: (c) => setServiceId((cur) => defaultService(menuServices(c), c.lastService, cur)),
     onLoaded: loadExisting,
@@ -307,9 +314,10 @@ function TranslateGenerate(props: {
       g.setError(null);
       g.setDeclined(false);
       try {
+        scope.assertCurrent();
         await remember(service);
         // 別篇正在翻時，不要先建好譯本才被拒絕
-        const busyNow = await api.translateStatus();
+        const busyNow = await scope.translateStatus();
         if (busyNow && busyNow.state === "running") throw new AppError("TranslateBusy", "busy");
         let materialId = resume;
         let initial = { total: 0, done: 0 };
@@ -318,15 +326,17 @@ function TranslateGenerate(props: {
         if (!materialId) {
           const read = await g.analyze("generate.noText", false, true);
           if (!read) return;
+          scope.assertCurrent();
           const created = await api.createOverlay(paperId, read.source.id, read.segments, read.modelPages, service);
+          scope.assertCurrent();
           materialId = created.materialId;
           initial = { total: read.segments.length, done: 0 };
           props.onChanged?.();
           const d = await api.getPaper(paperId);
-          if (g.alive.current) g.setDetail(d);
+          if (scope.isCurrent() && g.alive.current) g.setDetail(d);
         }
-        await api.translateRun(paperId, materialId, service);
-        expectTranslation(); // 翻完（全部成功）就自動產生譯本 PDF
+        await scope.translateRun(paperId, materialId, service);
+        expectTranslation(scope, paperId, materialId); // 翻完（全部成功）就自動產生譯本 PDF
         if (!g.alive.current) return;
         setResumeId(null);
         g.setJob({
@@ -344,7 +354,7 @@ function TranslateGenerate(props: {
         });
         g.setPhase("progress");
       } catch (e) {
-        if (!g.alive.current) return;
+        if (!scope.isCurrent() || !g.alive.current) return;
         g.setPhase(resume && g.phase === "progress" ? "progress" : "panel");
         g.fail("generate.start.failed", e);
       }
@@ -536,7 +546,9 @@ function TranslateGenerate(props: {
                     primary={existingCounts.done >= existingCounts.total && !generatedPdf}
                     block
                     disabled={buildNow}
-                    onClick={() => void startBuild(paperId, existing.materialId)}
+                    onClick={() => {
+                      if (getBuild() === build) void startBuild(scope, paperId, existing.materialId);
+                    }}
                   >
                     {generatedPdf
                       ? t("generate.build.redo")

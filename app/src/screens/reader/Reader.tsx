@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
-import { api, AppError, kindOf, type Highlight, type PaperDetail, type ToolboxDock, type ToolboxMode } from "../../api";
+import { api, AppError, forOpening, kindOf, type Highlight, type PaperDetail, type ToolboxDock, type ToolboxMode } from "../../api";
 import { isGeneratedPdf, lastDigest, sourcePdf } from "../../api/types";
 import { displayTitle } from "../../format";
 import { isBool, useBackOnTop, useLocalPref, useViewportSize } from "../../hooks";
@@ -103,10 +103,15 @@ export function Reader(props: {
   /** 蓋在閱讀畫面上的面板。 */
   sheets: SheetKind[];
   prefs: PrefsState;
+  isCurrent: () => boolean;
+  openingId: string | null;
   /** 記下了新的總頁數或離開時的位置：首頁的「第 7／30 頁」要重新讀。 */
   onChanged: () => void;
 }) {
-  const { paperId, nav, prefs } = props;
+  const { paperId, nav, prefs, isCurrent } = props;
+  // 這份閱讀工作連同計時器、背景和卸載保存，一律綁定開啟它時的庫。
+  const [openingId] = useState(props.openingId);
+  const staleOpening = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<PdfView | null>(null);
@@ -175,7 +180,8 @@ export function Reader(props: {
 
   // 劃線、筆刷、筆記窗格
   const notes = useNotes(paperId);
-  const ink = useInk(paperId, () => setToast(t("reader.brush.failed")));
+  const [inkScope] = useState(() => forOpening(openingId, isCurrent));
+  const ink = useInk(paperId, inkScope, () => setToast(t("reader.brush.failed")));
   const { pane, update: updatePane, toggle: togglePane, leave } = useNotesPane(nav);
   const [brushOn, setBrushOn] = useState(false);
   const [brush, setBrush] = useState<BrushPick>({ color: 0, width: 0, eraser: false });
@@ -206,6 +212,11 @@ export function Reader(props: {
 
   const onSaveFailed = useCallback((e: unknown) => {
     const kind = e instanceof AppError ? e.kind : "Unknown";
+    if (kind === "StaleLibrary") {
+      staleOpening.current = true;
+      setSaveNote(t("error.StaleLibrary"));
+      return;
+    }
     failures.current += 1;
     const hopeless = kind === "ReadOnly" || kind === "NoSpace" || kind === "PermissionDenied";
     if (!noted.current && (hopeless || failures.current >= 2)) {
@@ -221,19 +232,21 @@ export function Reader(props: {
   const savedMoves = useRef(0);
   const savePosition = useCallback((): Promise<void> => {
     window.clearTimeout(saveTimer.current);
+    // 從閱讀器前往設定還原時，卸載仍要清計時器，但不能把舊位置記進新庫。
+    if (!isCurrent() || staleOpening.current) return Promise.resolve();
     const view = viewRef.current;
     const material = materialRef.current;
     if (!view || !material || view.numPages === 0 || moves.current === savedMoves.current) return Promise.resolve();
     const p = view.getPosition();
     const at = moves.current;
     return api
-      .recordPosition(paperId, material, p.page, p.offset, p.zoom, p.left)
+      .recordPosition(openingId, paperId, material, p.page, p.offset, p.zoom, p.left)
       .then(() => {
         failures.current = 0;
         savedMoves.current = at;
       })
       .catch(onSaveFailed);
-  }, [paperId, onSaveFailed]);
+  }, [openingId, paperId, onSaveFailed, isCurrent]);
   // 離開時記下的位置寫完之後，首頁的「讀到第幾頁」要重新讀（首頁一直留在底下，不會自己重讀）
   const onChangedRef = useRef(props.onChanged);
   useEffect(() => {
@@ -285,6 +298,7 @@ export function Reader(props: {
     detailRef.current = detail;
   });
   const refreshDetail = useCallback(() => {
+    if (!isCurrent()) return;
     api
       .getPaper(paperId)
       .then((next) => {
@@ -295,7 +309,7 @@ export function Reader(props: {
         if (changed) setReopen((n) => n + 1);
       })
       .catch(() => {});
-  }, [paperId]);
+  }, [paperId, isCurrent]);
   useEffect(() => {
     const on = (e: Event) => {
       if ((e as CustomEvent<{ paperId: string }>).detail.paperId === paperId) refreshDetail();
@@ -352,6 +366,7 @@ export function Reader(props: {
     (async () => {
       try {
         const size = await api.materialSize(paperId, materialId);
+        if (cancelled || !isCurrent()) return;
         const total = await view.load(paperId, materialId, size);
         if (cancelled) return;
         materialRef.current = materialId;
@@ -402,9 +417,11 @@ export function Reader(props: {
           .outline()
           .then((items) => !cancelled && setOutline({ phase: "ready", items }))
           .catch(() => !cancelled && setOutline({ phase: "failed" }));
-        if (!opened.current) {
+        if (!opened.current && !staleOpening.current && isCurrent()) {
           opened.current = true;
-          await api.recordOpen(paperId, materialId).catch(onSaveFailed);
+          await api.recordOpen(openingId, paperId, materialId).catch((e: unknown) => {
+            if (!cancelled && isCurrent()) onSaveFailed(e);
+          });
         }
       } catch (e) {
         if (cancelled) return;
@@ -427,13 +444,15 @@ export function Reader(props: {
       cancelled = true;
       document.removeEventListener("visibilitychange", onHidden);
       window.removeEventListener("pagehide", savePosition);
-      void savePosition().then(() => onChangedRef.current());
+      void savePosition().then(() => {
+        if (!staleOpening.current && isCurrent()) onChangedRef.current();
+      });
       carry.current = view.getSwitchPosition();
       view.destroy();
       viewRef.current = null;
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [paperId, materialId, savePosition, onSaveFailed, reopen]);
+  }, [openingId, paperId, materialId, savePosition, onSaveFailed, reopen, isCurrent]);
 
   // 從連結來的新目標（已經開著這一篇時再點一次連結）
   useEffect(() => {
@@ -467,8 +486,10 @@ export function Reader(props: {
 
   // ---------- 看法與段落：原文、譯本、原頁疊譯文、譯文；PDF 上點一段（`useReaderViews.ts`） ----------
 
+  const [pdfScope] = useState(() => forOpening(openingId, isCurrent));
   const views = useReaderViews({
     paperId,
+    pdfScope,
     nav,
     sheets: props.sheets,
     materials,
@@ -742,7 +763,7 @@ export function Reader(props: {
     const view = viewRef.current;
     if (!view || !materialId) return;
     const done = await ink.undo(materialId, view.visiblePages());
-    if (!done) setToast(t("reader.brush.nothingToUndo"));
+    if (!done && inkScope.isCurrent()) setToast(t("reader.brush.nothingToUndo"));
   };
 
   /** 清除這一頁的筆跡：直接清，提示給「復原」（整頁畫回去）。 */
@@ -750,7 +771,7 @@ export function Reader(props: {
     const view = viewRef.current;
     if (!view || !materialId) return;
     const step = await ink.clearPage(materialId, view.getPosition().page - 1);
-    if (!step) return;
+    if (!step || !inkScope.isCurrent()) return;
     setToast({
       message: t("reader.brush.cleared"),
       keep: true,
@@ -871,6 +892,7 @@ export function Reader(props: {
       await new Promise((r) => window.setTimeout(r, 150));
     }
     try {
+      if (!isCurrent()) return;
       await api.removeMaterial(paperId, id, d.token);
     } catch (e) {
       refreshDetail();
@@ -889,6 +911,7 @@ export function Reader(props: {
             const latest = (await api.listRemovedMaterials())
               .filter((e) => e.paper_id === paperId && e.material.id === id)
               .sort((a, b) => (b.removed_at ?? "").localeCompare(a.removed_at ?? ""))[0];
+            if (!isCurrent()) return;
             if (!latest) throw new AppError("NotFound", "removed material");
             await api.restoreMaterial(latest.folder);
             refreshDetail();
@@ -1407,6 +1430,7 @@ export function Reader(props: {
         {props.sheets.includes("exportMenu") ? (
           <ExportSheet
             key="export"
+            ink={inkScope}
             paperId={paperId}
             materialId={materialId ?? undefined}
             overlayId={views.overlayMat?.id}

@@ -7,15 +7,17 @@
 
 use crate::commands::export::{ExportFile, copy_out, exports_dir, file_stem, paper_title};
 use crate::commands::translate::{
-    UsageMeter, engine_for, fallback_offer, find_service, latest_overlay_terms, user_glossary,
+    UsageMeter, engine_for, fallback_offer, find_service, overlay_entries, to_paper_terms,
+    user_glossary,
 };
 use crate::error::{ApiError, ApiResult, ErrorKind};
-use crate::state::AppState;
+use crate::state::{AppState, DigestPermit};
 use crate::translate::{
     FallbackOffer, HasState, Job, JobSlot, JobState, Service, TranslateSettings, api_kind,
     offers_fallback, section_labels,
 };
 use paperreader_core::digest::{DigestDoc, DigestDraft, DigestSection, PointDraft};
+use paperreader_core::ids::new_id;
 use paperreader_core::jsonio::VersionToken;
 use paperreader_translate::{
     Cancel, DigestInput, DigestResult, DigestSegment, DigestStage, DigestState, run_digest,
@@ -57,6 +59,8 @@ pub fn next_chat_fallback<'a>(t: &'a TranslateSettings, failed: &str) -> Option<
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DigestStatus {
+    /// 取消、續做只認畫面看見的這一次執行，不認同名文獻或同一服務。
+    pub run_id: String,
     pub paper_id: String,
     pub service: String,
     pub state: JobState,
@@ -85,6 +89,9 @@ impl HasState for DigestStatus {
 /// 重點筆記工作接著做（換服務、再寫一次）要留的東西。
 #[derive(Clone)]
 pub struct DigestCarry {
+    opening_id: String,
+    /// 已交回的進度可續做；留弱參照，不能讓已經結束的工作永久占庫。
+    permit: std::sync::Weak<DigestPermit>,
     source_material: String,
     /// 要送的內容：開始時就定好預設組、區段與術語（停下來之後改了設定，接著做的部分仍照同一份）。
     input: Arc<DigestInput>,
@@ -127,16 +134,44 @@ pub async fn digest_run(
     abstract_text: Option<String>,
     service: String,
     replaces: Option<String>,
-) -> ApiResult<()> {
+    opening_id: Option<String>,
+) -> ApiResult<String> {
+    let carry = prepare(
+        &state,
+        opening_id,
+        &paper_id,
+        source_material,
+        segments,
+        abstract_text,
+        replaces,
+    )
+    .await?;
+    start(app, &state, &slot, paper_id, carry, service, None).await
+}
+
+async fn prepare(
+    state: &AppState,
+    opening_id: Option<String>,
+    paper_id: &str,
+    source_material: String,
+    segments: Vec<DigestSegmentInput>,
+    abstract_text: Option<String>,
+    replaces: Option<String>,
+) -> ApiResult<DigestCarry> {
+    let opening_id = opening_id.ok_or_else(stale)?;
     if segments.is_empty() || segments.len() > 20_000 {
         return Err(bad("segments"));
     }
-    let (pid, mid) = (paper_id.clone(), source_material.clone());
-    let (pages, title) = state
-        .lib("digest_run", move |l| {
+    let t = state.translate_settings();
+    let lang = t.target_lang.clone();
+    let (pid, mid) = (paper_id.to_owned(), source_material.clone());
+    let (pages, title, paper_terms) = state
+        .lib_for_opening("digest_run", Some(opening_id.clone()), move |l| {
             let (p, _) = l.get_paper(&pid)?;
             let pages = p.materials.iter().find(|m| m.id == mid).map(|m| m.pages);
-            Ok((pages, p.bib.title.filter(|t| !t.trim().is_empty())))
+            let terms = overlay_entries(l, &p, &pid, &lang);
+            let terms = paperreader_translate::terms_in_use(&to_paper_terms(&terms));
+            Ok((pages, p.bib.title.filter(|t| !t.trim().is_empty()), terms))
         })
         .await?;
     let pages = match pages {
@@ -150,11 +185,7 @@ pub async fn digest_run(
     {
         return Err(bad("segment page"));
     }
-    let t = state.translate_settings();
-    // 選用的預設組、術語庫與這篇譯本已定的譯法，開始時就定好
     let preset = t.digest_preset();
-    // 這篇最新那份同語言譯本的術語（跟著譯文疊加檔）
-    let paper_terms = latest_overlay_terms(&state, &paper_id, &t.target_lang).await;
     let input = DigestInput {
         title,
         abstract_text: abstract_text.filter(|a| !a.trim().is_empty()),
@@ -170,18 +201,23 @@ pub async fn digest_run(
         target_lang: t.target_lang.clone(),
         instructions: preset.text.clone(),
         sections: preset.section_specs(),
-        glossary: user_glossary(&state),
+        glossary: user_glossary(state),
         paper_terms,
     };
-    let carry = DigestCarry {
+    Ok(DigestCarry {
+        opening_id,
+        permit: std::sync::Weak::new(),
         source_material,
         sections: section_labels(&preset, &t.target_lang),
         input: Arc::new(input),
         progress: DigestState::default(),
         result: None,
         replaces,
-    };
-    start(app, &state, &slot, paper_id, carry, service).await
+    })
+}
+
+fn stale() -> ApiError {
+    ApiError::new(ErrorKind::StaleLibrary, "digest opening or job changed")
 }
 
 /// 停下來之後用另一個服務（或同一個）接著做：沿用做好的部分。
@@ -191,15 +227,32 @@ pub async fn digest_continue(
     state: State<'_, AppState>,
     slot: State<'_, DigestSlot>,
     service: String,
-) -> ApiResult<()> {
-    let (paper_id, carry) = slot
-        .peek(|j| match j.status.state {
-            JobState::Running => Err(ApiError::new(ErrorKind::TranslateBusy, "a job is running")),
+    opening_id: Option<String>,
+    run_id: String,
+) -> ApiResult<String> {
+    let (paper_id, carry) = continuation(&slot, opening_id.as_deref(), &run_id)?;
+    start(app, &state, &slot, paper_id, carry, service, Some(run_id)).await
+}
+
+fn continuation(
+    slot: &DigestSlot,
+    opening_id: Option<&str>,
+    run_id: &str,
+) -> ApiResult<(String, DigestCarry)> {
+    slot.peek(|j| {
+        if Some(j.extra.opening_id.as_str()) != opening_id || j.status.run_id != run_id {
+            return Err(stale());
+        }
+        match j.status.state {
+            JobState::Running => Err(ApiError::new(
+                ErrorKind::DigestBusy,
+                "digest is still active",
+            )),
             JobState::Finished => Err(bad("already finished")),
             _ => Ok((j.status.paper_id.clone(), j.extra.clone())),
-        })
-        .ok_or_else(|| ApiError::new(ErrorKind::NotFound, "no digest job"))??;
-    start(app, &state, &slot, paper_id, carry, service).await
+        }
+    })
+    .ok_or_else(stale)?
 }
 
 /// 用 `service` 開始（或接著）做：`carry` 是原文、要送的內容、做好的部分與要取代的舊的一份。
@@ -208,9 +261,10 @@ async fn start(
     state: &AppState,
     slot: &DigestSlot,
     paper_id: String,
-    carry: DigestCarry,
+    mut carry: DigestCarry,
     service: String,
-) -> ApiResult<()> {
+    previous: Option<String>,
+) -> ApiResult<String> {
     let t = state.translate_settings();
     let svc = find_service(&t, &service)?;
     if !svc.provider.is_chat_model() {
@@ -227,7 +281,9 @@ async fn start(
         svc.name.trim().to_string()
     };
     let cancel = Cancel::new();
+    let run_id = new_id();
     let status = DigestStatus {
+        run_id: run_id.clone(),
         paper_id: paper_id.clone(),
         service: service.clone(),
         state: JobState::Running,
@@ -242,6 +298,14 @@ async fn start(
         input_tokens: 0,
         output_tokens: 0,
     };
+    let permit = state.claim_digest(carry.opening_id.clone()).await?;
+    // 準備引擎時另一個請求可能已接手甚至完成。領到活動權後不能重播舊進度。
+    if let Some(id) = previous
+        && slot.peek(|j| j.status.run_id == id) != Some(true)
+    {
+        return Err(stale());
+    }
+    carry.permit = Arc::downgrade(&permit);
     slot.begin(Job {
         cancel: cancel.clone(),
         status,
@@ -256,10 +320,18 @@ async fn start(
         mut progress,
         result,
         replaces,
+        ..
     } = carry;
     let mut meter = UsageMeter::new(&paper_id, "digest", &service);
+    let worker_id = run_id.clone();
     tauri::async_runtime::spawn(async move {
-        let publish = |f: &dyn Fn(&mut DigestStatus)| slot.publish(|j| f(&mut j.status));
+        let publish = |f: &dyn Fn(&mut DigestStatus)| {
+            slot.publish(|j| {
+                if j.status.run_id == worker_id {
+                    f(&mut j.status);
+                }
+            })
+        };
         // 模型那一段：已經有沒寫成的結果就不再送出。每開始一步就把到現在的用量記下
         let outcome = match result {
             Some(r) => Ok(r),
@@ -294,6 +366,7 @@ async fn start(
             Ok((r, label, provider, model)) => {
                 let written = write_digest(
                     &state,
+                    permit.clone(),
                     &paper_id,
                     (&source_material, &sections),
                     &input,
@@ -303,7 +376,8 @@ async fn start(
                 )
                 .await;
                 match written {
-                    Ok(material_id) => {
+                    Ok(None) => Box::new(|s: &mut DigestStatus| s.state = JobState::Cancelled),
+                    Ok(Some(material_id)) => {
                         let (points, dropped) = (r.items.len(), r.dropped);
                         Box::new(move |s: &mut DigestStatus| {
                             s.state = JobState::Finished;
@@ -342,33 +416,44 @@ async fn start(
             .and_then(|failed| next_chat_fallback(&state.translate_settings(), &failed).cloned());
         let offer: Option<FallbackOffer> = fallback_offer(&app, next).await;
         slot.publish(|j| {
-            final_state(&mut j.status);
-            j.status.fallback = offer;
+            if j.status.run_id != worker_id {
+                return;
+            }
+            if permit.cancelled() {
+                j.status.state = JobState::Cancelled;
+                j.status.fallback = None;
+            } else {
+                final_state(&mut j.status);
+                j.status.fallback = offer;
+            }
             j.extra.progress = progress;
             j.extra.result = keep_result;
         });
+        drop(permit);
     });
-    Ok(())
+    Ok(run_id)
 }
 
 /// 把模型做好的結果交給核心：核心檢查過結構、大小、頁碼範圍才寫（架構 5.3 規則 4）。
 /// 寫好之後，`replaces`（這篇原本的重點筆記）還在就移到回收區；移不成只記下，新的一份照樣算寫好。
+#[allow(clippy::too_many_arguments)]
 async fn write_digest(
     state: &AppState,
+    permit: Arc<DigestPermit>,
     paper_id: &str,
     (source_material, sections): (&str, &[DigestSection]),
     input: &DigestInput,
     r: &DigestResult,
     (label, provider, model): (&str, &str, &str),
     replaces: Option<&str>,
-) -> ApiResult<String> {
+) -> ApiResult<Option<String>> {
     let pid = paper_id.to_string();
     let (source, input, r) = (source_material.to_string(), input.clone(), r.clone());
     let sections = sections.to_vec();
     let (label, provider, model) = (label.to_string(), provider.to_string(), model.to_string());
     let replaces = replaces.map(String::from);
     state
-        .lib("digest_write", move |l| {
+        .commit_digest(permit, move |l| {
             write_digest_into(
                 l,
                 &pid,
@@ -463,14 +548,59 @@ fn build_draft(
 
 /// 目前（或最近一次）重點筆記工作的狀態；從沒有過就是 `null`。
 #[tauri::command]
-pub async fn digest_status(slot: State<'_, DigestSlot>) -> ApiResult<Option<DigestStatus>> {
-    Ok(slot.status())
+pub async fn digest_status(
+    state: State<'_, AppState>,
+    slot: State<'_, DigestSlot>,
+    opening_id: Option<String>,
+) -> ApiResult<Option<DigestStatus>> {
+    current_status(&state, &slot, opening_id).await
+}
+
+async fn current_status(
+    state: &AppState,
+    slot: &DigestSlot,
+    opening_id: Option<String>,
+) -> ApiResult<Option<DigestStatus>> {
+    // 逐篇排程器只問是否忙碌；畫面則還要核對當初開啟的那一庫。
+    let current = slot.peek(|j| (j.extra.opening_id.clone(), j.status.clone()));
+    state
+        .run("digest_status", move |s| {
+            let active = s.current_opening();
+            if opening_id.is_some() && opening_id != active {
+                return Err(stale());
+            }
+            Ok(current.and_then(|(id, status)| (Some(id) == active).then_some(status)))
+        })
+        .await
 }
 
 #[tauri::command]
-pub async fn digest_cancel(slot: State<'_, DigestSlot>) -> ApiResult<()> {
-    slot.cancel();
-    Ok(())
+pub async fn digest_cancel(
+    slot: State<'_, DigestSlot>,
+    opening_id: Option<String>,
+    run_id: String,
+) -> ApiResult<()> {
+    cancel_run(&slot, opening_id.as_deref(), &run_id)
+}
+
+fn cancel_run(slot: &DigestSlot, opening_id: Option<&str>, run_id: &str) -> ApiResult<()> {
+    slot.peek(|j| {
+        if Some(j.extra.opening_id.as_str()) != opening_id {
+            return Err(stale());
+        }
+        // 同一庫的舊號已不在槽內，取消無事可做。不可把換工作誤報成切庫，或觸及現任工作。
+        if j.status.run_id != run_id {
+            return Ok(());
+        }
+        if j.status.state == JobState::Running
+            && let Some(permit) = j.extra.permit.upgrade()
+            && permit.request_cancel()
+        {
+            j.cancel.cancel();
+        }
+        Ok(())
+    })
+    .ok_or_else(stale)?
 }
 
 // ---------- 讀、刪一點、標為已校對 ----------

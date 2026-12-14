@@ -751,6 +751,9 @@ pub struct FallbackOffer {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct JobStatus {
+    /// 只供原生槽隔離工作，非譯本內容或傳輸格式的一部分。
+    #[serde(skip)]
+    pub opening_id: String,
     pub paper_id: String,
     pub material_id: String,
     /// 這次用的服務（代號）。
@@ -853,13 +856,17 @@ impl<S: Clone + HasState, X> JobSlot<S, X> {
     pub fn status(&self) -> Option<S> {
         self.peek(|j| j.status.clone())
     }
-
-    pub fn cancel(&self) {
-        self.peek(|j| j.cancel.cancel());
-    }
 }
 
 impl JobSlot<JobStatus> {
+    pub fn cancel_for(&self, opening_id: &str) {
+        self.peek(|j| {
+            if j.status.opening_id == opening_id {
+                j.cancel.cancel();
+            }
+        });
+    }
+
     /// 這份譯本是不是正在翻（比較與套用要等它翻完，免得兩邊同時寫）。
     pub fn busy_with(&self, paper_id: &str, material_id: &str) -> bool {
         self.peek(|j| {

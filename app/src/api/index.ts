@@ -90,6 +90,11 @@ import type {
 } from "./types";
 
 export type * from "./types";
+
+/** 確認還原時的目的地。既有庫按開啟代號，未建庫才可指定儲存空間。 */
+export type RestoreTarget =
+  | { openingId: string; storageIfNone: null }
+  | { openingId: null; storageIfNone: Storage };
 // 版面模型交回的區塊：形狀定在分段的純函式那裡（Node 的測試也用），這裡只借用型別
 import type { RegionBox } from "../translate/regions";
 
@@ -105,6 +110,8 @@ const KNOWN_KIND_TABLE: Record<Exclude<ErrorKind, "Unknown">, true> = {
   InvalidInput: true,
   Io: true,
   NoLibrary: true,
+  StaleLibrary: true,
+  DigestBusy: true,
   NotPdf: true,
   Unsupported: true,
   Platform: true,
@@ -178,6 +185,89 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     throw toAppError(e);
   }
 }
+
+/** 在工作建立時綁定，不可在 await 後從當前畫面補取新代號。原生仍在庫鎖下驗代。 */
+export function forOpening(openingId: string | null, active: () => boolean) {
+  let expired = false;
+  const isCurrent = () => !expired && !!openingId && active();
+  const assertCurrent = () => {
+    if (!isCurrent()) throw new AppError("StaleLibrary", "");
+  };
+
+  async function scoped<T>(command: string, args: Record<string, unknown>): Promise<T> {
+    assertCurrent();
+    let result: T;
+    try {
+      result = await call<T>(command, { ...args, openingId });
+    } catch (e) {
+      // 原生可能比畫面先知道切庫；已失效的工作不可再以「失敗後重讀」續行。
+      if (kindOf(e) === "StaleLibrary") expired = true;
+      else assertCurrent();
+      throw e;
+    }
+    assertCurrent();
+    return result;
+  }
+
+  return {
+    isCurrent,
+    assertCurrent,
+    /** `segments` 是 `layout.ts` 分好的段落（依閱讀順序）；`abstractText` 另外帶給模型當前後文。 */
+    digestRun: (
+      paperId: string,
+      sourceMaterial: string,
+      segments: Array<{ page: number; source: string }>,
+      abstractText: string | null,
+      service: string,
+      /** 新的一份寫好之後移到回收區的舊重點筆記（重跑預設更新同一份）。 */
+      replaces: string | null = null,
+    ) => scoped<string>("digest_run", { paperId, sourceMaterial, segments, abstractText, service, replaces }),
+    /** 停下來之後用 `service` 接著做（做好的部分不重送）。 */
+    digestContinue: (service: string, runId: string) => scoped<string>("digest_continue", { service, runId }),
+    digestStatus: () => scoped<DigestStatus | null>("digest_status", {}),
+    /** 開始（或接著）翻：只翻還沒翻好的段落，已翻的與使用者挑的不動。 */
+    translateRun: (paperId: string, materialId: string, service: string) =>
+      scoped<void>("translate_run", { paperId, materialId, service }),
+    translateStatus: () => scoped<JobStatus | null>("translate_status", {}),
+    translateCancel: () => scoped<void>("translate_cancel", {}),
+    /** 保留二進位本文，開庫身分隨原工作送出，不在組檔完成後重新取得。 */
+    putGeneratedTranslation: async (
+      paperId: string,
+      overlayId: string,
+      bytes: Uint8Array,
+      pages: number,
+    ): Promise<GeneratedPut> => {
+      if (!openingId || !isCurrent()) throw new AppError("StaleLibrary", "");
+      let result: GeneratedPut;
+      try {
+        result = await invoke<GeneratedPut>("translation_pdf_put", bytes, {
+          headers: { "opening-id": openingId, "paper-id": paperId, "overlay-id": overlayId, pages: String(pages) },
+        });
+      } catch (e) {
+        const error = toAppError(e);
+        if (error.kind === "StaleLibrary") expired = true;
+        else assertCurrent();
+        throw error;
+      }
+      assertCurrent();
+      return result;
+    },
+    digestCancel: (runId: string) => scoped<void>("digest_cancel", { runId }),
+    // 筆跡（外殼自己讀最新的版本記號，畫面不管記號）
+    readInk: (paperId: string) => scoped<InkFile>("read_ink", { paperId }),
+    addStroke: (paperId: string, draft: StrokeInput) => scoped<Stroke>("add_stroke", { paperId, draft }),
+    deleteStroke: (paperId: string, strokeId: string) => scoped<void>("delete_stroke", { paperId, strokeId }),
+    clearInkPage: (paperId: string, materialId: string, pageIndex: number) =>
+      scoped<void>("clear_ink_page", { paperId, materialId, pageIndex }),
+  };
+}
+
+type OpeningScope = ReturnType<typeof forOpening>;
+export type PdfBuildScope = Pick<OpeningScope, "isCurrent" | "assertCurrent" | "putGeneratedTranslation">;
+export type TranslationScope = PdfBuildScope & Pick<OpeningScope, "translateRun" | "translateStatus" | "translateCancel">;
+export type DigestScope = Pick<OpeningScope, "isCurrent" | "assertCurrent" | "digestRun" | "digestContinue" | "digestCancel" | "digestStatus">;
+export type InkScope = Pick<OpeningScope, "isCurrent" | "assertCurrent" | "readInk" | "addStroke" | "deleteStroke" | "clearInkPage">;
+export type InkReader = Pick<InkScope, "readInk" | "assertCurrent">;
 
 let platformOnce: Promise<Platform> | null = null;
 
@@ -280,13 +370,6 @@ export const api = {
   openNotesExternal: (paperId: string, obsidian: boolean) =>
     call<"opened" | "no_app" | "not_shareable">("open_notes_external", { paperId, obsidian }),
 
-  // 筆跡（外殼自己讀最新的版本記號，畫面不管記號）
-  readInk: (paperId: string) => call<InkFile>("read_ink", { paperId }),
-  addStroke: (paperId: string, draft: StrokeInput) => call<Stroke>("add_stroke", { paperId, draft }),
-  deleteStroke: (paperId: string, strokeId: string) => call<void>("delete_stroke", { paperId, strokeId }),
-  clearInkPage: (paperId: string, materialId: string, pageIndex: number) =>
-    call<void>("clear_ink_page", { paperId, materialId, pageIndex }),
-
   // 翻譯（產生）：設定、金鑰（只能寫入與清除，讀不回來）、譯文疊加檔、背景翻譯
   translateSettings: () => call<TranslateSettingsView>("translate_settings_get"),
   /** 只改給了的欄位（其他畫面剛改的不會被蓋掉）。 */
@@ -347,9 +430,6 @@ export const api = {
   /** 跨欄、跨頁被切成前後兩段的句子（接續）：每一對是（前一段, 後一段）的代號。 */
   overlayContinuations: (paperId: string, materialId: string) =>
     call<Array<[string, string]>>("overlay_continuations", { paperId, materialId }),
-  /** 開始（或接著）翻：只翻還沒翻好的段落，已翻的與使用者挑的不動。背景進行，立刻交回。 */
-  translateRun: (paperId: string, materialId: string, service: string) =>
-    call<void>("translate_run", { paperId, materialId, service }),
 
   /** 全部引擎的申報。 */
   translateEngines: () => call<EngineInfo[]>("translate_engines"),
@@ -397,20 +477,8 @@ export const api = {
   translateStatus: () => call<JobStatus | null>("translate_status"),
 
   // 重點筆記：開始（背景）、進度、取消、換服務接著做；讀、刪一點、標為已校對；匯出、用其他應用打開
-  /** `segments` 是 `layout.ts` 分好的段落（依閱讀順序）；`abstractText` 另外帶給模型當前後文。 */
-  digestRun: (
-    paperId: string,
-    sourceMaterial: string,
-    segments: Array<{ page: number; source: string }>,
-    abstractText: string | null,
-    service: string,
-    /** 新的一份寫好之後移到回收區的舊重點筆記（重跑預設更新同一份）。 */
-    replaces: string | null = null,
-  ) => call<void>("digest_run", { paperId, sourceMaterial, segments, abstractText, service, replaces }),
-  /** 停下來之後用 `service` 接著做（做好的部分不重送）。 */
-  digestContinue: (service: string) => call<void>("digest_continue", { service }),
+  // 逐篇排程器僅問是否有背景工作，原生不交回其他開庫世代的狀態。
   digestStatus: () => call<DigestStatus | null>("digest_status"),
-  digestCancel: () => call<void>("digest_cancel"),
   digestRead: (paperId: string, materialId: string) => call<DigestView>("digest_read", { paperId, materialId }),
   /** 刪一點；交回新的版本記號。 */
   digestDeletePoint: (paperId: string, materialId: string, pointId: string, token: string) =>
@@ -421,7 +489,6 @@ export const api = {
   /** 用其他應用打開一份唯讀的複本：`opened`、`no_app` 或 `not_shareable`。 */
   digestOpenExternal: (paperId: string, materialId: string) =>
     call<string>("digest_open_external", { paperId, materialId }),
-  translateCancel: () => call<void>("translate_cancel"),
 
   // 產生的譯本 PDF
   /** 系統內建的中日韓字型檔（唯讀；找不到是 `NoFont`）。 */
@@ -452,27 +519,11 @@ export const api = {
       throw toAppError(e);
     }
   },
-  /** 把組好的譯本 PDF 存成這篇的譯本材料（第一次新增，之後原地更新）。`overlayId` 是由哪一份譯文疊加檔產生。 */
-  putGeneratedTranslation: async (
-    paperId: string,
-    overlayId: string,
-    bytes: Uint8Array,
-    pages: number,
-  ): Promise<GeneratedPut> => {
-    try {
-      return await invoke<GeneratedPut>("translation_pdf_put", bytes, {
-        headers: { "paper-id": paperId, "overlay-id": overlayId, pages: String(pages) },
-      });
-    } catch (e) {
-      throw toAppError(e);
-    }
-  },
-
   // 備份
   /** 匯出：把整個文獻庫寫成備份檔放在暫存；耗時。接著用 `deliverExport` 交給使用者。 */
   exportBackupFile: () => call<ExportResult>("export_backup_file"),
   /** 選備份檔、還原、換過去（目前的文獻庫是空的就放在原位，否則放在旁邊）；成功後要重新整理目錄。 */
-  restoreBackupFromPicker: () => call<RestoreResult>("restore_backup_from_picker"),
+  restoreBackupFromPicker: (target: RestoreTarget) => call<RestoreResult>("restore_backup_from_picker", target),
   /**
    * 從另一台加入：選同步包或備份檔，照種類加入或還原。還沒有文獻庫時放在正式位置；
    * `storage` 是放哪一種空間（`null`：剛從授權頁回來，有權限放共用空間）。
@@ -556,9 +607,10 @@ export const api = {
   takeLink: () => call<string | null>("take_link"),
 
   // 閱讀
-  recordOpen: (paperId: string, materialId: string) =>
-    call<void>("record_open", { paperId, materialId }),
+  recordOpen: (openingId: string | null, paperId: string, materialId: string) =>
+    call<void>("record_open", { openingId, paperId, materialId }),
   recordPosition: (
+    openingId: string | null,
     paperId: string,
     materialId: string,
     page: number,
@@ -566,8 +618,8 @@ export const api = {
     zoom: number | null,
     /** 畫面左緣在那一頁寬度的幾分之幾（放大讀一欄時）；不知道給 `null`。 */
     left: number | null,
-  ) => call<boolean>("record_position", { paperId, materialId, page, offset, zoom, left }),
-  setRead: (paperId: string, read: boolean) => call<void>("set_read", { paperId, read }),
+  ) => call<boolean>("record_position", { openingId, paperId, materialId, page, offset, zoom, left }),
+  setRead: (openingId: string | null, paperId: string, read: boolean) => call<void>("set_read", { openingId, paperId, read }),
   readingProgress: (paperId: string) => call<ReadingProgress>("reading_progress", { paperId }),
   /** 閱讀紀錄：每次打開一列，最近的在前。 */
   readingHistory: () => call<HistoryEntry[]>("reading_history"),

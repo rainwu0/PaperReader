@@ -38,9 +38,21 @@ impl From<StrokeInput> for StrokeDraft {
 }
 
 #[tauri::command]
-pub async fn read_ink(state: State<'_, AppState>, paper_id: String) -> ApiResult<InkFile> {
+pub async fn read_ink(
+    state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+) -> ApiResult<InkFile> {
+    read_ink_at(&state, opening_id, paper_id).await
+}
+
+pub(crate) async fn read_ink_at(
+    state: &AppState,
+    opening_id: Option<String>,
+    paper_id: String,
+) -> ApiResult<InkFile> {
     state
-        .lib("read_ink", move |l| {
+        .lib_for_opening("read_ink", opening_id, move |l| {
             l.read_ink(&paper_id).map(|(doc, _)| doc)
         })
         .await
@@ -49,11 +61,21 @@ pub async fn read_ink(state: State<'_, AppState>, paper_id: String) -> ApiResult
 #[tauri::command]
 pub async fn add_stroke(
     state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+    draft: StrokeInput,
+) -> ApiResult<Stroke> {
+    add_stroke_at(&state, opening_id, paper_id, draft).await
+}
+
+pub(crate) async fn add_stroke_at(
+    state: &AppState,
+    opening_id: Option<String>,
     paper_id: String,
     draft: StrokeInput,
 ) -> ApiResult<Stroke> {
     state
-        .lib("add_stroke", move |l| {
+        .lib_for_opening("add_stroke", opening_id, move |l| {
             let (_, token) = l.read_ink(&paper_id)?;
             l.add_stroke(&paper_id, draft.into(), token.as_ref())
                 .map(|(stroke, _)| stroke)
@@ -64,11 +86,21 @@ pub async fn add_stroke(
 #[tauri::command]
 pub async fn delete_stroke(
     state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+    stroke_id: String,
+) -> ApiResult<()> {
+    delete_stroke_at(&state, opening_id, paper_id, stroke_id).await
+}
+
+pub(crate) async fn delete_stroke_at(
+    state: &AppState,
+    opening_id: Option<String>,
     paper_id: String,
     stroke_id: String,
 ) -> ApiResult<()> {
     state
-        .lib("delete_stroke", move |l| {
+        .lib_for_opening("delete_stroke", opening_id, move |l| {
             let (_, token) = l.read_ink(&paper_id)?;
             let token = token.ok_or_else(|| paperreader_core::error::LibError::NotFound {
                 what: "ink file".to_string(),
@@ -81,12 +113,23 @@ pub async fn delete_stroke(
 #[tauri::command]
 pub async fn clear_ink_page(
     state: State<'_, AppState>,
+    opening_id: Option<String>,
+    paper_id: String,
+    material_id: String,
+    page_index: u32,
+) -> ApiResult<()> {
+    clear_ink_page_at(&state, opening_id, paper_id, material_id, page_index).await
+}
+
+pub(crate) async fn clear_ink_page_at(
+    state: &AppState,
+    opening_id: Option<String>,
     paper_id: String,
     material_id: String,
     page_index: u32,
 ) -> ApiResult<()> {
     state
-        .lib("clear_ink_page", move |l| {
+        .lib_for_opening("clear_ink_page", opening_id, move |l| {
             let (_, Some(token)) = l.read_ink(&paper_id)? else {
                 return Ok(());
             };

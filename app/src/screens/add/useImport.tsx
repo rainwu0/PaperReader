@@ -137,12 +137,14 @@ export function useImport(lib: Library, nav: Nav, notify: Notify, addPdf: () => 
   /** 寫完之後：沒有書目的篇讀 PDF 自帶的篇名與作者（照「加入」的做法；有書目或使用者改過的不動）。 */
   const fillAdded = async (added: Array<[number, string]>, release: () => void) => {
     try {
+      if (!lib.isCurrent()) return;
       const details = await Promise.all(added.map(([, id]) => api.getPaper(id).catch(() => null)));
+      if (!lib.isCurrent()) return;
       const runs: Array<Promise<boolean>> = [];
       for (const d of details) {
         const source = d ? sourcePdf(d.paper.materials) : undefined;
         const name = source?.provenance?.origin_name;
-        if (d && name) runs.push(fillFromPdfInfo(d.paper.id, name));
+        if (d && name) runs.push(fillFromPdfInfo(d.paper.id, name, lib.isCurrent));
       }
       release(); // 每一篇都排好「補完之前不做逐篇處理」了
       await Promise.all(runs);
@@ -220,9 +222,9 @@ export function useImport(lib: Library, nav: Nav, notify: Notify, addPdf: () => 
   const removeImported = async (ids: string[]) => {
     await nav.back();
     try {
-      const done = await removeAdded(ids);
+      const done = await removeAdded(ids, lib.isCurrent);
       await lib.refresh().catch(() => {});
-      undo(t("bulk.removed", { n: done.length }), () => restoreAll(done));
+      undo(t("bulk.removed", { n: done.length }), () => restoreAll(done, lib.isCurrent));
     } catch (e) {
       await lib.refresh().catch(() => {});
       const kind = kindOf(e);

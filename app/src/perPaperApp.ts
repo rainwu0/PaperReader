@@ -28,9 +28,9 @@ const IDLE_RETRY_MS = 60_000;
 export const BIB_FILLED = "pr-bib-filled";
 
 const builtin: BuiltinTask[] = [
-  bibIdsTask(async (paperId, fill) => {
+  bibIdsTask(async (paperId, fill, signal) => {
     const changed = await api.fillBibBlanks(paperId, fill);
-    if (changed) window.dispatchEvent(new CustomEvent(BIB_FILLED, { detail: { paperId } }));
+    if (changed && !signal.aborted) window.dispatchEvent(new CustomEvent(BIB_FILLED, { detail: { paperId } }));
     return changed;
   }),
   // 抽文字：原文逐頁的文字存成 `text.json`，全文搜尋與之後的功能用
@@ -61,7 +61,7 @@ function unusable(e: unknown): unknown {
   return new SourceUnusable(name === "PasswordException" ? "Encrypted" : "Unreadable");
 }
 
-function withSource<T>(paper: PaperRef, work: (src: OpenedSource) => Promise<T>): Promise<T> {
+function withSource<T>(paper: PaperRef, work: (src: OpenedSource) => Promise<T>, signal: AbortSignal): Promise<T> {
   return enqueuePdf("background", async () => {
     // 開檔（`withPdf`）的錯誤是原文的問題；`work` 裡的錯誤（抽取丟出的）原樣交回
     let opened = false;
@@ -77,9 +77,9 @@ function withSource<T>(paper: PaperRef, work: (src: OpenedSource) => Promise<T>)
           xmp: typeof xmp === "string" ? xmp : null,
           readPages: (count, stop) => readPages(src, pdf, () => {}, stop, count),
         });
-      });
-      // 沒有給 `cancelled`，`withPdf` 不會交回 null
-      return out as T;
+      }, () => signal.aborted);
+      if (out === null) throw new Error("stopped");
+      return out;
     } catch (e) {
       throw opened ? e : unusable(e);
     }

@@ -236,6 +236,8 @@ export type Storage = "shared" | "private";
 export type LibraryState = "not_created" | "ready" | "read_only" | "access_lost" | "missing";
 
 export interface LibraryStatus {
+  /** 核心在實際開庫時發給這次工作的身分。同一路徑重開也不同。 */
+  openingId: string | null;
   state: LibraryState;
   storage: Storage | null;
   path: string | null;
@@ -470,6 +472,8 @@ export interface ExportResult {
 }
 
 export interface RestoreResult {
+  /** 還原提交當下的開庫身分；取消時為 null。 */
+  openingId: string | null;
   cancelled: boolean;
   /** 讀進來的是備份檔還是同步包（從另一台加入兩種都收）。取消時是 `null`。 */
   kind: "backup" | "sync" | null;
@@ -755,6 +759,8 @@ export type ErrorKind =
   | "InvalidInput"
   | "Io"
   | "NoLibrary"
+  | "StaleLibrary"
+  | "DigestBusy"
   | "NotPdf"
   | "Unsupported"
   | "Platform"
@@ -1288,6 +1294,7 @@ export interface DigestView {
 
 /** 重點筆記工作的狀態。 */
 export interface DigestStatus {
+  runId: string;
   paperId: string;
   service: string;
   state: JobState;
